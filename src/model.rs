@@ -61,6 +61,10 @@ pub struct Engagement {
     pub target_channel: Option<u16>,
     pub scan_prefix: Option<PathBuf>,
     pub capture_prefix: Option<PathBuf>,
+    #[serde(default)]
+    pub audit_wordlist: Option<String>,
+    #[serde(default)]
+    pub audit_wordlist_sha256: Option<String>,
     pub audit_recovered: Option<bool>,
     pub audit_guesses: Option<u64>,
     pub audit_elapsed_seconds: Option<u64>,

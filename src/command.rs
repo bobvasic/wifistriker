@@ -76,6 +76,7 @@ pub fn preflight() -> Vec<(String, Option<PathBuf>)> {
     const REQUIRED: &[&str] = &[
         "aircrack-ng",
         "airodump-ng",
+        "curl",
         "ip",
         "iw",
         "nmcli",

@@ -5,6 +5,7 @@ mod parser;
 mod report;
 mod store;
 mod ui;
+mod wordlists;
 mod workflow;
 
 use anyhow::{Context, Result, bail};

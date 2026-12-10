@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "wifistriker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1895,6 +1895,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "uuid",
  "which",

@@ -1,4 +1,5 @@
 use crate::app::{App, Tab};
+use crate::wordlists::TOP_WORDLISTS;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -402,10 +403,94 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if app.audit_manual_edit {
+        render_manual_audit(frame, area, app);
+        return;
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),
+            Constraint::Length(3),
+            Constraint::Length(8),
+            Constraint::Min(3),
+        ])
+        .split(area.inner(Margin::new(1, 0)));
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Capture: {}",
+            if app.capture_path.is_empty() {
+                "No capture selected"
+            } else {
+                &app.capture_path
+            }
+        ))
+        .wrap(Wrap { trim: false })
+        .block(bordered("CAPTURE")),
+        chunks[0],
+    );
+    let rows = TOP_WORDLISTS.iter().map(|spec| {
+        Row::new(vec![
+            Cell::from(spec.name),
+            Cell::from(spec.candidates),
+            Cell::from(spec.download_size()),
+            Cell::from(spec.expanded_size()),
+            Cell::from(spec.license),
+            Cell::from(if spec.local_path(&app.store).is_file() {
+                "cached"
+            } else {
+                "download"
+            }),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(30),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Percentage(20),
+            Constraint::Length(10),
+        ],
+    )
+    .header(
+        Row::new([
+            "Wordlist",
+            "Candidates",
+            "Download",
+            "Expanded",
+            "License",
+            "State",
+        ])
+        .style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
+    )
+    .block(bordered("MANAGED TOP FIVE"))
+    .row_highlight_style(Style::default().bg(PANEL_2).fg(GREEN))
+    .highlight_symbol("▶ ");
+    let mut state = TableState::default();
+    state.select(Some(app.wordlist_index));
+    frame.render_stateful_widget(table, chunks[1], &mut state);
+    let selected = TOP_WORDLISTS[app.wordlist_index];
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(selected.description),
+            Line::from(Span::styled(
+                "↑/↓ select · D download and verify · Enter prepare and audit · M manual path",
+                Style::default().fg(GREEN),
+            )),
+        ])
+        .style(Style::default().fg(MUTED))
+        .wrap(Wrap { trim: true })
+        .block(bordered("OFFLINE DICTIONARY AUDIT")),
+        chunks[2],
+    );
+}
+
+fn render_manual_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
             Constraint::Length(4),
             Constraint::Min(4),
         ])
@@ -423,7 +508,7 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
     render_input(
         frame,
         chunks[1],
-        "WORDLIST PATH — type, Backspace edits, Enter starts",
+        "WORDLIST PATH — type, Backspace edits, Enter starts, Esc returns",
         &app.wordlist_path,
         true,
     );

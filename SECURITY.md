@@ -23,12 +23,18 @@ recovered credential as sensitive.
 - Aircrack output is redacted before it reaches the activity log.
 - Compressed dictionaries are expanded into a temporary `0600` file and removed
   after use.
+- Managed dictionaries are downloaded from pinned URLs, verified with pinned
+  SHA-256 digests, and cached in a private `0700` directory.
 - External tools are called without a shell, reducing command-injection risk.
 
 These controls do not replace full-disk encryption, a secure desktop session,
 or an engagement-specific evidence-handling procedure. A terminal recorder,
 screen capture, swap, crash dump, privileged debugger, or compromised dependency
 may still expose sensitive data.
+
+Some managed dictionaries are derived from previously disclosed credentials.
+Treat the cached files as sensitive assessment material and apply the written
+engagement's retention and deletion requirements to them.
 
 ## Privilege boundary
 

@@ -134,7 +134,7 @@ fi
 
 missing_commands() {
     missing=""
-    for command_name in aircrack-ng airodump-ng ip iw nmcli pkexec timeout; do
+    for command_name in aircrack-ng airodump-ng curl ip iw nmcli pkexec timeout; do
         if ! command -v "$command_name" >/dev/null 2>&1; then
             missing="$missing $command_name"
         fi
@@ -160,17 +160,17 @@ install_dependencies() {
     if command -v apt-get >/dev/null 2>&1; then
         as_system_root apt-get update
         as_system_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            aircrack-ng iw iproute2 network-manager policykit-1 ca-certificates
+            aircrack-ng curl iw iproute2 network-manager policykit-1 ca-certificates
     elif command -v dnf >/dev/null 2>&1; then
-        as_system_root dnf install -y aircrack-ng iw iproute NetworkManager polkit ca-certificates
+        as_system_root dnf install -y aircrack-ng curl iw iproute NetworkManager polkit ca-certificates
     elif command -v pacman >/dev/null 2>&1; then
         as_system_root pacman -S --needed --noconfirm \
-            aircrack-ng iw iproute2 networkmanager polkit ca-certificates
+            aircrack-ng curl iw iproute2 networkmanager polkit ca-certificates
     elif command -v zypper >/dev/null 2>&1; then
         as_system_root zypper --non-interactive install \
-            aircrack-ng iw iproute2 NetworkManager polkit ca-certificates
+            aircrack-ng curl iw iproute2 NetworkManager polkit ca-certificates
     else
-        fail "unsupported package manager; install aircrack-ng, iw, iproute2, NetworkManager, and PolicyKit"
+        fail "unsupported package manager; install aircrack-ng, curl, iw, iproute2, NetworkManager, and PolicyKit"
     fi
 
     remaining=$(missing_commands)

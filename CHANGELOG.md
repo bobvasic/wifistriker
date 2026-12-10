@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — 2026-12-10
+
+- Added a five-list managed dictionary catalog to the Audit TUI.
+- Added resumable downloads, pinned source revisions, SHA-256 verification,
+  private caching, and source attribution.
+- Preserved manual plain-text and gzip wordlist selection.
+- Added `curl` to automatic Linux dependency installation.
+
 ## 0.1.0 — 2026-12-10
 
 - Added the authorization-first Ratatui engagement workflow.

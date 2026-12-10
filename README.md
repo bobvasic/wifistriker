@@ -47,6 +47,8 @@ Supported package-manager families are Debian/Ubuntu/Kali (`apt`), Fedora/RHEL
 - Pins a passive capture to that BSSID and channel while waiting for a natural
   WPA authentication exchange.
 - Runs `aircrack-ng` offline against a plain or gzip-compressed dictionary.
+- Offers five managed dictionaries with resumable downloads, pinned versions,
+  and SHA-256 verification.
 - Shows a recovered passphrase once, redacts it from activity logs, and zeroizes
   the in-memory result when dismissed.
 - Restores the adapter to managed mode and returns it to NetworkManager.
@@ -67,7 +69,9 @@ WiFiStriker has several guardrails by design:
 7. Recovered credentials are excluded from JSON state, logs, and reports.
 8. A compressed dictionary is expanded to a private temporary file and removed
    immediately after the audit.
-9. Quitting restores an active audit adapter before the program exits.
+9. Managed dictionaries are stored privately and accepted only after their
+   pinned SHA-256 digest matches.
+10. Quitting restores an active audit adapter before the program exits.
 
 See [SECURITY.md](SECURITY.md) for the threat model and responsible-use policy.
 
@@ -76,14 +80,14 @@ See [SECURITY.md](SECURITY.md) for the threat model and responsible-use policy.
 - Linux
 - A dedicated monitor-mode-capable Wi-Fi adapter
 - A PolicyKit authentication agent for `pkexec`
-- `aircrack-ng`, `airodump-ng`, `iw`, `ip`, and NetworkManager's `nmcli`
+- `aircrack-ng`, `airodump-ng`, `curl`, `iw`, `ip`, and NetworkManager's `nmcli`
 
 The one-command installer handles the software requirements. For manual
 installation on Ubuntu/Debian:
 
 ```bash
 sudo apt update
-sudo apt install aircrack-ng iw iproute2 network-manager policykit-1
+sudo apt install aircrack-ng curl iw iproute2 network-manager policykit-1
 ```
 
 Do not launch the whole TUI as root. WiFiStriker uses `pkexec` only for the
@@ -125,12 +129,28 @@ The numbered tabs are also keyboard shortcuts:
 | `2` Adapter | Inspect and select the dedicated adapter | `R`, `↑/↓`, `Enter` |
 | `3` Discover | Run a bounded passive AP sweep | `S`, `+/-`, `↑/↓`, `Enter` |
 | `4` Capture | Wait passively for a natural handshake | `C`/`Enter`, `+/-` |
-| `5` Audit | Enter the wordlist path and test offline | type path, `Enter` |
+| `5` Audit | Download a managed wordlist and test offline | `↑/↓`, `Enter`; `D` caches, `M` uses a manual path |
 | `6` Report | Generate evidence and restore adapter | `G`, `X` |
 
 Use `←/→` to change tabs and `Q` to quit safely. The application refuses to
 quit while a bounded scan/capture/audit task is still running, preventing an
 orphaned background capture process.
+
+## Managed wordlists
+
+The Audit screen includes a curated five-list catalog: Probable WPA 204K,
+SecLists Xato 10M, Ignis 10M, Kali RockYou, and CrackStation Human Only.
+Press `Enter` to prepare the selected list and start the audit, or `D` to cache
+it without starting. WiFiStriker resumes interrupted downloads, verifies a
+pinned SHA-256 digest on every use, and caches the result under
+`~/.local/share/wifistriker/wordlists` with private permissions. The lists are
+downloaded on demand because the combined expanded data is close to 1 GiB and
+each source has its own attribution terms.
+
+WPA/WPA2 precomputed PMK tables are tied to the network SSID, which is used as
+the salt. WiFiStriker therefore uses the portable dictionary workflow for fresh
+authorized targets. See [docs/wordlists.md](docs/wordlists.md) for exact pinned
+sources, sizes, digests, and license notes.
 
 ## Evidence layout
 
@@ -174,6 +194,8 @@ The main modules are deliberately small and auditable:
 - A dictionary miss does not prove a passphrase is strong.
 - `pkexec` behavior depends on the desktop/session PolicyKit agent.
 - The current release targets Linux and WPA/WPA2-Personal capture workflows.
+- The managed catalog is a practical curated set, not an objective global
+  ranking, and upstream availability can change.
 
 ## License
 

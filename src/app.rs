@@ -2,6 +2,7 @@ use crate::command::preflight;
 use crate::model::{AccessPoint, AuditResult, Engagement, RecoveredSecret, WirelessInterface};
 use crate::report::write_report;
 use crate::store::EngagementStore;
+use crate::wordlists::{TOP_WORDLISTS, download_wordlist, write_catalog_attribution};
 use crate::workflow::{
     self, audit, capture_handshake, enable_monitor_mode, passive_scan, restore_interface,
 };
@@ -70,6 +71,12 @@ enum TaskMessage {
         result: Result<AuditResult, String>,
         logs: Vec<String>,
     },
+    Wordlist {
+        result: Result<PathBuf, String>,
+        logs: Vec<String>,
+        name: String,
+        audit_after: bool,
+    },
     Restore {
         engagement: Engagement,
         result: Result<(), String>,
@@ -99,6 +106,8 @@ pub struct App {
     pub capture_duration: u64,
     pub capture_path: String,
     pub wordlist_path: String,
+    pub wordlist_index: usize,
+    pub audit_manual_edit: bool,
     pub monitor_active: bool,
     pub secret: Option<RecoveredSecret>,
     pub store: EngagementStore,
@@ -142,6 +151,8 @@ impl App {
             capture_duration: 1800,
             capture_path: String::new(),
             wordlist_path: String::new(),
+            wordlist_index: 0,
+            audit_manual_edit: false,
             monitor_active: false,
             secret: None,
             store,
@@ -156,6 +167,10 @@ impl App {
                 self.secret = None;
                 self.status = "Recovered value dismissed and cleared from memory.".to_owned();
             }
+            return;
+        }
+        if self.tab == Tab::Audit && self.audit_manual_edit {
+            self.handle_audit(key);
             return;
         }
         if matches!(key.code, KeyCode::Char('q'))
@@ -464,14 +479,60 @@ impl App {
     }
 
     fn handle_audit(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Backspace => {
-                self.wordlist_path.pop();
+        if self.audit_manual_edit {
+            match key.code {
+                KeyCode::Esc => self.audit_manual_edit = false,
+                KeyCode::Backspace => {
+                    self.wordlist_path.pop();
+                }
+                KeyCode::Enter => self.spawn_audit(),
+                KeyCode::Char(character) => self.wordlist_path.push(character),
+                _ => {}
             }
-            KeyCode::Enter => self.spawn_audit(),
-            KeyCode::Char(character) => self.wordlist_path.push(character),
+            return;
+        }
+        match key.code {
+            KeyCode::Up => self.wordlist_index = self.wordlist_index.saturating_sub(1),
+            KeyCode::Down if self.wordlist_index + 1 < TOP_WORDLISTS.len() => {
+                self.wordlist_index += 1
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => self.spawn_wordlist_download(false),
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                self.audit_manual_edit = true;
+                self.status = "Manual wordlist path entry enabled.".to_owned();
+            }
+            KeyCode::Enter => self.spawn_wordlist_download(true),
             _ => {}
         }
+    }
+
+    fn spawn_wordlist_download(&mut self, audit_after: bool) {
+        if !self.ready_for_task() {
+            return;
+        }
+        let spec = TOP_WORDLISTS[self.wordlist_index];
+        self.begin_task(&format!("Preparing {}", spec.name));
+        let sender = self.sender.clone();
+        let store = self.store.clone();
+        thread::spawn(move || {
+            let mut logs = Vec::new();
+            let result = match write_catalog_attribution(&store) {
+                Ok(()) => match download_wordlist(spec, &store) {
+                    Ok((path, download_logs)) => {
+                        logs.extend(download_logs);
+                        Ok(path)
+                    }
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = sender.send(TaskMessage::Wordlist {
+                result,
+                logs,
+                name: spec.name.to_owned(),
+                audit_after,
+            });
+        });
     }
 
     fn spawn_audit(&mut self) {
@@ -486,11 +547,23 @@ impl App {
             self.fail("A capture and wordlist path are required.");
             return;
         }
+        let capture = expand_tilde(&self.capture_path);
+        let wordlist = expand_tilde(&self.wordlist_path);
+        if let Some(spec) = TOP_WORDLISTS
+            .iter()
+            .find(|spec| spec.local_path(&self.store) == wordlist)
+        {
+            engagement.audit_wordlist = Some(spec.name.to_owned());
+            engagement.audit_wordlist_sha256 = Some(spec.sha256.to_owned());
+        } else {
+            engagement.audit_wordlist = wordlist
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            engagement.audit_wordlist_sha256 = None;
+        }
         self.begin_task("Offline dictionary audit in progress");
         let sender = self.sender.clone();
         let store = self.store.clone();
-        let capture = expand_tilde(&self.capture_path);
-        let wordlist = expand_tilde(&self.wordlist_path);
         thread::spawn(
             move || match audit(&mut engagement, &store, &capture, &wordlist) {
                 Ok(output) => {
@@ -652,6 +725,24 @@ impl App {
                                 self.status = audit_result.message;
                             }
                             self.tab = Tab::Report;
+                        }
+                        Err(error) => self.fail(error),
+                    }
+                }
+                TaskMessage::Wordlist {
+                    result,
+                    logs,
+                    name,
+                    audit_after,
+                } => {
+                    self.logs.extend(logs);
+                    match result {
+                        Ok(path) => {
+                            self.wordlist_path = path.display().to_string();
+                            self.status = format!("Verified and cached {name}.");
+                            if audit_after {
+                                self.spawn_audit();
+                            }
                         }
                         Err(error) => self.fail(error),
                     }

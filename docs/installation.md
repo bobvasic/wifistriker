@@ -28,7 +28,7 @@ not required.
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
   https://raw.githubusercontent.com/bobvasic/wifistriker/main/install.sh |
-  sh -s -- --release v0.1.0
+  sh -s -- --release v0.2.0
 ```
 
 ## Custom prefix

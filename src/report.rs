@@ -46,6 +46,8 @@ pub fn build_markdown(engagement: &Engagement) -> String {
         .audit_elapsed_seconds
         .map(|number| number.to_string())
         .unwrap_or_else(|| "Not recorded".to_owned());
+    let wordlist = value(engagement.audit_wordlist.as_deref());
+    let wordlist_sha256 = value(engagement.audit_wordlist_sha256.as_deref());
     format!(
         "# WiFiStriker assessment report\n\n\
 Generated: {}  \n\
@@ -61,6 +63,8 @@ Engagement ID: `{}`\n\n\
 - Channel: {}\n\
 - Capture prefix: `{}`\n\n\
 ## Offline dictionary audit\n\n\
+- Wordlist: {}\n\
+- Verified SHA-256: `{}`\n\
 - Result: **{}**\n\
 - Guesses tested: {}\n\
 - Elapsed seconds: {}\n\n\
@@ -85,6 +89,8 @@ and reports must be retained and shared according to the engagement agreement.\n
         value(engagement.target_bssid.as_deref()),
         channel,
         capture,
+        wordlist,
+        wordlist_sha256,
         audit_result,
         guesses,
         elapsed,
@@ -120,6 +126,8 @@ mod tests {
             target_channel: None,
             scan_prefix: None,
             capture_prefix: None,
+            audit_wordlist: Some("fixture.txt".into()),
+            audit_wordlist_sha256: None,
             audit_recovered: Some(true),
             audit_guesses: Some(42),
             audit_elapsed_seconds: Some(1),

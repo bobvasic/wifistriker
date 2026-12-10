@@ -66,6 +66,8 @@ impl EngagementStore {
             target_channel: None,
             scan_prefix: None,
             capture_prefix: None,
+            audit_wordlist: None,
+            audit_wordlist_sha256: None,
             audit_recovered: None,
             audit_guesses: None,
             audit_elapsed_seconds: None,
@@ -74,6 +76,10 @@ impl EngagementStore {
         engagement.add_event("engagement_created", "Authorization and scope recorded");
         self.save(&engagement)?;
         Ok(engagement)
+    }
+
+    pub fn wordlists_dir(&self) -> PathBuf {
+        self.data_dir.join("wordlists")
     }
 
     pub fn save(&self, engagement: &Engagement) -> Result<()> {
