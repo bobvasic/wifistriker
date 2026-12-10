@@ -1,7 +1,7 @@
 # WiFiStriker
 
 <p align="center">
-  <img src="assets/wifistriker-hero.png" alt="WiFiStriker enterprise wireless security assessment hero" width="100%">
+  <img src="assets/wifistriker-hero-v2.png" alt="WiFiStriker open source Rust wireless security assessment terminal" width="100%">
 </p>
 
 WiFiStriker is a native Rust terminal application for repeatable, authorized
