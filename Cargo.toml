@@ -1,6 +1,6 @@
 [package]
 name = "wifistriker"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Authorization-first terminal workflow for repeatable Wi-Fi security assessments"
 license = "MIT"

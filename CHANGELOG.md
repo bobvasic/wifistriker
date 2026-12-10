@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.4 — 2026-12-10
+
+- Rendered a premium ASCII `WIFISTRIKER` wordmark with crimson and white accents.
+- Refined scan/capture progress animations with clearer staged visuals and accent styling.
+
 ## 0.2.1 — 2026-12-10
 
 - Added a prominent authorized-use and sole-user-responsibility notice.

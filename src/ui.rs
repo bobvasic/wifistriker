@@ -18,6 +18,8 @@ const AMBER: Color = Color::Rgb(255, 201, 107);
 const TEXT: Color = Color::Rgb(215, 238, 230);
 const MUTED: Color = Color::Rgb(125, 163, 151);
 const RED: Color = Color::Rgb(255, 108, 122);
+const CRIMSON: Color = Color::Rgb(220, 38, 58);
+const WHITE: Color = Color::Rgb(245, 245, 245);
 
 pub fn draw(frame: &mut Frame<'_>, app: &App) {
     let area = frame.area();
@@ -27,17 +29,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         .direction(Direction::Vertical)
         .constraints(if compact {
             [
-                Constraint::Length(3),
+                Constraint::Length(4),
                 Constraint::Length(1),
-                Constraint::Min(16),
+                Constraint::Min(14),
                 Constraint::Length(3),
                 Constraint::Length(1),
             ]
         } else {
             [
-                Constraint::Length(4),
+                Constraint::Length(6),
                 Constraint::Length(3),
-                Constraint::Min(15),
+                Constraint::Min(13),
                 Constraint::Length(9),
                 Constraint::Length(2),
             ]
@@ -69,32 +71,101 @@ fn bordered(title: &'static str) -> Block<'static> {
 fn render_brand(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let columns = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(30), Constraint::Length(22)])
+        .constraints([Constraint::Min(30), Constraint::Length(24)])
         .split(area.inner(Margin::new(1, 0)));
-    let mut title_lines = vec![Line::from(vec![
-        Span::styled(
-            "◉  WIFISTRIKER",
-            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("   Rust assessment console", Style::default().fg(MUTED)),
-    ])];
-    if area.height > 3 {
-        title_lines.push(Line::from(Span::styled(
-            "Passive capture  ·  offline audit  ·  redacted evidence",
-            Style::default().fg(MUTED),
-        )));
-    }
+
+    let compact = area.height < 6 || columns[0].width < 72;
+    let title_lines = if compact {
+        vec![
+            Line::from(vec![
+                Span::styled(
+                    "◢◤ ",
+                    Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "WIFI",
+                    Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "STRIKER",
+                    Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  ◥◣",
+                    Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "   Rust wireless assessment console",
+                    Style::default().fg(MUTED),
+                ),
+            ]),
+            Line::from(Span::styled(
+                "Passive capture  ·  offline audit  ·  redacted evidence",
+                Style::default().fg(MUTED),
+            )),
+        ]
+    } else {
+        let wifi = Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD);
+        let striker = Style::default().fg(WHITE).add_modifier(Modifier::BOLD);
+        let accent = Style::default().fg(CRIMSON);
+        let dim = Style::default().fg(MUTED);
+        vec![
+            Line::from(vec![
+                Span::styled(" __      __ ___  ___  ___ ", wifi),
+                Span::styled(" ___  _____  ___   ___  _  __ ___  ___ ", striker),
+                Span::styled("  ((◉))", accent),
+            ]),
+            Line::from(vec![
+                Span::styled(" \\ \\    / /|_ _|| __||_ _|", wifi),
+                Span::styled("/ __||_   _|| _ \\ |_ _|| |/ /| __|| _ \\", striker),
+                Span::styled("   ))) ", dim),
+            ]),
+            Line::from(vec![
+                Span::styled("  \\ \\/\\/ /  | | | _|  | | ", wifi),
+                Span::styled("\\__ \\  | |  |   /  | | | ' < | _| |   /", striker),
+                Span::styled("  (((( ", accent),
+            ]),
+            Line::from(vec![
+                Span::styled("   \\_/\\_/  |___||_|  |___|", wifi),
+                Span::styled("|___/  |_|  |_|_\\ |___||_|\\_\\|___||_|_\\", striker),
+                Span::styled("   ))) ", dim),
+                Span::styled("  passive capture · offline audit", dim),
+            ]),
+        ]
+    };
     let title = Text::from(title_lines);
     frame.render_widget(Paragraph::new(title).block(bordered("CONSOLE")), columns[0]);
-    let badge = if app.task_running {
-        format!("●  {}", app.task_label.to_ascii_uppercase())
+
+    let (badge_text, badge_color) = if app.task_running {
+        (format!("●  {}", app.task_label.to_ascii_uppercase()), AMBER)
     } else {
-        "●  SAFE MODE".to_owned()
+        ("◉  SAFE MODE".to_owned(), GREEN)
+    };
+    let badge_lines = if area.height >= 6 {
+        vec![
+            Line::from(Span::styled(
+                badge_text,
+                Style::default()
+                    .fg(badge_color)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "authorized use only",
+                Style::default().fg(MUTED),
+            )),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            badge_text,
+            Style::default()
+                .fg(badge_color)
+                .add_modifier(Modifier::BOLD),
+        ))]
     };
     frame.render_widget(
-        Paragraph::new(badge)
+        Paragraph::new(badge_lines)
             .alignment(Alignment::Center)
-            .style(Style::default().fg(if app.task_running { AMBER } else { GREEN }))
             .block(bordered("STATE")),
         columns[1],
     );
@@ -636,82 +707,131 @@ fn spinner(tick: usize) -> &'static str {
     FRAMES[tick % FRAMES.len()]
 }
 
-fn scan_art(tick: usize) -> Vec<String> {
-    let pulse = tick % 4;
-    let sweep = ["|", "/", "-", "\\", "|", "/", "-", "\\"][tick % 8];
-    let (a, b, c) = match pulse {
+fn scan_art(tick: usize) -> Vec<Line<'static>> {
+    let pulse = tick % 8;
+    let sweep = ["◜", "◝", "◞", "◟", "◜", "◝", "◞", "◟"][pulse];
+    let beam = match pulse {
+        0 | 4 => "·",
+        1 | 3 | 5 | 7 => "•",
+        _ => "●",
+    };
+    let (ring_top, r1, r2, r3, r4, r5, ring_bottom) = match pulse % 4 {
         0 => (
-            " .       .       . ",
-            "   .   .   .   .   ",
-            "     .  . .  .     ",
+            "               .    ·    .               ",
+            "            ·      ╭─────╮      ·            ",
+            "         ·     ╭─┤  )))))  ├─╮     ·         ",
+            "        ·    ╭┤   ((  ◉  ))   ├╮    ·        ",
+            "         ·     ╰─┤  (((((  ├─╯     ·         ",
+            "            ·      ╰─────╯      ·            ",
+            "               '    ·    '               ",
         ),
         1 => (
-            "  .     . .     .  ",
-            "   .  .     .  .   ",
-            "    .    .    .    ",
+            "            .    ·  ·  ·    .            ",
+            "          ·      ╭─────────╮      ·          ",
+            "        ·    ╭──┤ ))))))))) ├──╮    ·        ",
+            "       ·   ╭─┤  (((  ◉  )))  ├─╮   ·       ",
+            "        ·    ╰──┤ ((((((((( ├──╯    ·        ",
+            "          ·      ╰─────────╯      ·          ",
+            "            '    ·  ·  ·    '            ",
         ),
         2 => (
-            "   .   .   .   .   ",
-            "  .   .     .   .  ",
-            " .      . .      . ",
+            "         .    ·   · · ·   ·    .         ",
+            "        ·      ╭─────────────╮      ·        ",
+            "       ·   ╭───┤)))))))))))))├───╮   ·       ",
+            "      ·  ╭──┤ ((((   ◉   )))) ├──╮  ·      ",
+            "       ·   ╰───┤(((((((((((((├───╯   ·       ",
+            "        ·      ╰─────────────╯      ·        ",
+            "         '    ·   · · ·   ·    '         ",
         ),
         _ => (
-            "  .     . .     .  ",
-            "   .  .     .  .   ",
-            "    .    .    .    ",
+            "            .    ·  ·  ·    .            ",
+            "          ·      ╭─────────╮      ·          ",
+            "        ·    ╭──┤ ))))))))) ├──╮    ·        ",
+            "       ·   ╭─┤  (((  ◉  )))  ├─╮   ·       ",
+            "        ·    ╰──┤ ((((((((( ├──╯    ·        ",
+            "          ·      ╰─────────╯      ·          ",
+            "            '    ·  ·  ·    '            ",
         ),
     };
-    let r1 = match pulse {
-        0 => "          .  ~  .          ",
-        1 => "       .   ~ ~ ~   .       ",
-        2 => "    .    ~ ~ ~ ~ ~    .    ",
-        _ => "       .   ~ ~ ~   .       ",
+    let meters = [
+        "▁▂▃▄▅▆▇█▇▆▅▄▃▂▁",
+        "▂▃▄▅▆▇█▇▆▅▄▃▂▁▂",
+        "▃▄▅▆▇█▇▆▅▄▃▂▁▂▃",
+        "▄▅▆▇█▇▆▅▄▃▂▁▂▃▄",
+    ];
+    let meter = meters[pulse % meters.len()];
+    let dim = Style::default().fg(MUTED);
+    let frame_style = Style::default().fg(GREEN);
+    let core = Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD);
+    let accent = Style::default().fg(WHITE).add_modifier(Modifier::BOLD);
+
+    let core_line = |line: &'static str| -> Line<'static> {
+        let mut spans = Vec::new();
+        let mut buf = String::new();
+        let mut buf_is_core = false;
+        let mut buf_set = false;
+        for ch in line.chars() {
+            let is_core = ch == '◉';
+            if !buf_set {
+                buf_is_core = is_core;
+                buf_set = true;
+            }
+            if is_core != buf_is_core {
+                let style = if buf_is_core { core } else { frame_style };
+                spans.push(Span::styled(std::mem::take(&mut buf), style));
+                buf_is_core = is_core;
+            }
+            buf.push(ch);
+        }
+        if !buf.is_empty() {
+            let style = if buf_is_core { core } else { frame_style };
+            spans.push(Span::styled(buf, style));
+        }
+        Line::from(spans)
     };
-    let r2 = match pulse {
-        0 => "       .    (((    .       ",
-        1 => "    .     ((((((     .    ",
-        2 => "  .     ((((((((((     .  ",
-        _ => "    .     ((((((     .    ",
-    };
-    let r3 = match pulse {
-        0 => "    .     (( ◉ ))     .    ",
-        1 => "  .     (((  ◉  )))     .  ",
-        2 => " .    ((((   ◉   ))))    . ",
-        _ => "  .     (((  ◉  )))     .  ",
-    };
-    let r4 = match pulse {
-        0 => "       .    )))    .       ",
-        1 => "    .     ))))))     .    ",
-        2 => "  .     ))))))))))     .  ",
-        _ => "    .     ))))))     .    ",
-    };
-    let r5 = match pulse {
-        0 => "          '  ~  '          ",
-        1 => "       '   ~ ~ ~   '       ",
-        2 => "    '    ~ ~ ~ ~ ~    '    ",
-        _ => "       '   ~ ~ ~   '       ",
-    };
+
     vec![
-        format!("      {a}"),
-        format!("    {r1}"),
-        format!("  {r2}"),
-        format!("{r3}  sweep {sweep}"),
-        format!("  {r4}"),
-        format!("    {r5}"),
-        format!("      {b}"),
-        format!("        {c}"),
+        Line::from(Span::styled(format!("  {ring_top}"), dim)),
+        core_line(r1),
+        core_line(r2),
+        {
+            let mut line = core_line(r3);
+            line.spans.push(Span::raw("  "));
+            line.spans.push(Span::styled(sweep.to_owned(), core));
+            line.spans.push(Span::styled(" sweep", dim));
+            line
+        },
+        core_line(r4),
+        core_line(r5),
+        Line::from(Span::styled(format!("  {ring_bottom}"), dim)),
+        Line::from(vec![
+            Span::raw("             "),
+            Span::styled(beam.to_owned(), Style::default().fg(CRIMSON)),
+            Span::raw("  "),
+            Span::styled(meter.to_owned(), frame_style),
+            Span::raw("  "),
+            Span::styled(beam.to_owned(), Style::default().fg(CRIMSON)),
+            Span::raw("             "),
+        ]),
+        Line::from(vec![
+            Span::styled("             passive spectrum sweep", dim),
+            Span::styled("  •  ", Style::default().fg(CRIMSON)),
+            Span::styled("live", accent),
+        ]),
     ]
 }
 
-fn capture_art(tick: usize) -> Vec<String> {
-    let phase = tick % 6;
+fn capture_art(tick: usize) -> Vec<Line<'static>> {
+    let phase = tick % 8;
     let left = match phase {
         0 => " ))      ",
         1 => " )))     ",
-        2 => " ))))    ",
-        3 => "  )))    ",
-        4 => " )))) )  ",
-        _ => "  )))    ",
+        2 => "))))     ",
+        3 => " ))))    ",
+        4 => "  )))    ",
+        5 => " )))) )  ",
+        6 => "  )))    ",
+        _ => " ))      ",
     };
     let mid = match phase {
         0 => "  ·  ·  ",
@@ -719,45 +839,126 @@ fn capture_art(tick: usize) -> Vec<String> {
         2 => "·  ·  · ",
         3 => " · ·  · ",
         4 => "·  · ·  ",
-        _ => "  ·  ·  ",
+        5 => " ·  · · ",
+        6 => "  · ·  ·",
+        _ => " ·  ·  ·",
     };
     let right = match phase {
         0 => "      (( ",
         1 => "     ((( ",
-        2 => "    (((( ",
-        3 => "    (((  ",
-        4 => "  ( (((( ",
-        _ => "    (((  ",
+        2 => "     ))))",
+        3 => "    (((( ",
+        4 => "    (((  ",
+        5 => "  ( (((( ",
+        6 => "    (((  ",
+        _ => "      (( ",
     };
     let lock = match phase {
-        0 | 3 => "  [ handshake? ]  ",
-        1 | 4 => "  [ listening… ]  ",
-        _ => "  [ eapol wait ]  ",
+        0 | 4 => "  [ listening… ]  ",
+        1 | 5 => "  [ eapol wait ]  ",
+        2 | 6 => "  [ handshake? ]  ",
+        _ => "  [  verifying ]  ",
     };
+    let trace = match phase % 4 {
+        0 => "▁▂▃▄▅▄▃▂▁▂▃▄▅▆▅▄▃▂",
+        1 => "▂▃▄▅▆▅▄▃▂▁▂▃▄▅▆▇▆▅▄",
+        2 => "▃▄▅▆▇▆▅▄▃▂▁▂▃▄▅▆▅▄▃",
+        _ => "▄▅▆▅▄▃▂▁▂▃▄▅▆▇▆▅▄▃▂",
+    };
+    let frame_style = Style::default().fg(GREEN);
+    let dim = Style::default().fg(MUTED);
+    let core = Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD);
+    let signal = Style::default().fg(AMBER);
+    let label = Style::default().fg(WHITE).add_modifier(Modifier::BOLD);
+
     vec![
-        "   ╭──────────╮                         ╭──────────╮   ".to_owned(),
-        format!("   │   AP ◉   │{left}{mid}{right}│   ◉ STA  │   "),
-        format!("   │  target  │~~~~~~~~{lock}~~~~~~~~│  client  │   "),
-        "   ╰──────────╯                         ╰──────────╯   ".to_owned(),
-        "                                                       ".to_owned(),
-        "        passive monitor · no deauth · receiver only    ".to_owned(),
+        Line::from(Span::styled(
+            "      ╭────────────╮                         ╭────────────╮      ".to_owned(),
+            frame_style,
+        )),
+        Line::from(vec![
+            Span::styled("      │    AP ".to_owned(), frame_style),
+            Span::styled("◉".to_owned(), core),
+            Span::styled("    │".to_owned(), frame_style),
+            Span::styled(left.to_owned(), signal),
+            Span::styled(mid.to_owned(), dim),
+            Span::styled(right.to_owned(), signal),
+            Span::styled("│    ".to_owned(), frame_style),
+            Span::styled("◉".to_owned(), core),
+            Span::styled(" STA   │      ".to_owned(), frame_style),
+        ]),
+        Line::from(vec![
+            Span::styled("      │  ".to_owned(), frame_style),
+            Span::styled("target AP".to_owned(), Style::default().fg(WHITE)),
+            Span::styled(" │                         │   ".to_owned(), frame_style),
+            Span::styled("client".to_owned(), Style::default().fg(WHITE)),
+            Span::styled("   │      ".to_owned(), frame_style),
+        ]),
+        Line::from(vec![
+            Span::styled("      ╰─────┬──────╯".to_owned(), frame_style),
+            Span::styled("~~~~~~~~".to_owned(), dim),
+            Span::styled(lock.to_owned(), label),
+            Span::styled("~~~~~~~~".to_owned(), dim),
+            Span::styled("╰──────┬─────╯      ".to_owned(), frame_style),
+        ]),
+        Line::from(vec![
+            Span::styled("            │                ".to_owned(), frame_style),
+            Span::styled("802.11 / EAPOL".to_owned(), Style::default().fg(CRIMSON)),
+            Span::styled("                │            ".to_owned(), frame_style),
+        ]),
+        Line::from(vec![
+            Span::styled("            ╰──────────────  ".to_owned(), frame_style),
+            Span::styled(trace.to_owned(), signal),
+            Span::styled("  ──────────────╯            ".to_owned(), frame_style),
+        ]),
+        Line::from(vec![
+            Span::styled("                passive monitor ".to_owned(), dim),
+            Span::styled("·".to_owned(), Style::default().fg(CRIMSON)),
+            Span::styled(" no deauth ".to_owned(), dim),
+            Span::styled("·".to_owned(), Style::default().fg(CRIMSON)),
+            Span::styled(" receiver only            ".to_owned(), dim),
+        ]),
     ]
 }
 
-fn generic_art(tick: usize) -> Vec<String> {
-    let dots = ".".repeat((tick % 4) + 1);
+fn generic_art(tick: usize) -> Vec<Line<'static>> {
+    let pulse = tick % 8;
+    let bar = [
+        "▰▱▱▱▱▱",
+        "▰▰▱▱▱▱",
+        "▰▰▰▱▱▱",
+        "▰▰▰▰▱▱",
+        "▰▰▰▰▰▱",
+        "▰▰▰▰▰▰",
+        "▱▰▰▰▰▰",
+        "▱▱▰▰▰▰",
+    ][pulse];
+    let sweep = ["◜", "◝", "◞", "◟", "◜", "◝", "◞", "◟"][pulse];
+    let frame_style = Style::default().fg(GREEN);
+    let accent = Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD);
+    let label = Style::default().fg(WHITE).add_modifier(Modifier::BOLD);
     vec![
-        "   ╭──────────────────────────────────────────────╮   ".to_owned(),
-        format!(
-            "   │   {}  operation in progress{:<16}│   ",
-            spinner(tick),
-            dots
-        ),
-        "   ╰──────────────────────────────────────────────╯   ".to_owned(),
+        Line::from(Span::styled(
+            "          ╭──────────────────────────────────────────╮          ".to_owned(),
+            frame_style,
+        )),
+        Line::from(vec![
+            Span::styled("          │   ".to_owned(), frame_style),
+            Span::styled(sweep.to_owned(), accent),
+            Span::styled("  ".to_owned(), frame_style),
+            Span::styled("OPERATION IN PROGRESS".to_owned(), label),
+            Span::styled("   ".to_owned(), frame_style),
+            Span::styled(bar.to_owned(), Style::default().fg(GREEN)),
+            Span::styled("   │          ".to_owned(), frame_style),
+        ]),
+        Line::from(Span::styled(
+            "          ╰──────────────────────────────────────────╯          ".to_owned(),
+            frame_style,
+        )),
     ]
 }
 
-fn task_art(app: &App) -> Vec<String> {
+fn task_art(app: &App) -> Vec<Line<'static>> {
     let t = tick(app);
     let label = app.task_label.to_ascii_lowercase();
     if label.contains("scan") || label.contains("discover") {
@@ -770,14 +971,28 @@ fn task_art(app: &App) -> Vec<String> {
 }
 
 fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'static str) {
-    let block = bordered(title).border_style(Style::default().fg(AMBER));
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(AMBER))
+        .style(Style::default().bg(PANEL).fg(TEXT))
+        .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height < 6 || inner.width < 20 {
         frame.render_widget(
-            Paragraph::new(format!("{} {}", spinner(tick(app)), app.task_detail))
-                .style(Style::default().fg(AMBER))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("{} ", spinner(tick(app))),
+                    Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(app.task_detail.clone(), Style::default().fg(AMBER)),
+            ]))
+            .wrap(Wrap { trim: true }),
             inner,
         );
         return;
@@ -793,15 +1008,9 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'stat
         ])
         .split(inner);
 
-    let art = task_art(app);
-    let art_lines = art
-        .into_iter()
-        .map(|line| Line::from(Span::styled(line, Style::default().fg(GREEN))))
-        .collect::<Vec<_>>();
+    let art_lines = task_art(app);
     frame.render_widget(
-        Paragraph::new(art_lines)
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(GREEN)),
+        Paragraph::new(art_lines).alignment(Alignment::Center),
         chunks[0],
     );
 
@@ -809,18 +1018,22 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'stat
     let stage = app.task_phase().to_ascii_uppercase();
     let eta = app
         .task_eta_secs()
-        .map(|s| format!("  ·  ETA ~{s}s"))
-        .unwrap_or_else(|| "  ·  ETA unknown".to_owned());
+        .map(|s| format!("ETA ~{s}s"))
+        .unwrap_or_else(|| "ETA calculating".to_owned());
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
-                format!("{}  {stage}", spinner(tick(app))),
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                format!("{}  ", spinner(tick(app))),
+                Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  ·  elapsed {elapsed}s{eta}"),
-                Style::default().fg(MUTED),
+                stage,
+                Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
             ),
+            Span::styled("  ·  ".to_owned(), Style::default().fg(CRIMSON)),
+            Span::styled(format!("elapsed {elapsed}s"), Style::default().fg(MUTED)),
+            Span::styled("  ·  ".to_owned(), Style::default().fg(CRIMSON)),
+            Span::styled(eta, Style::default().fg(MUTED)),
         ]))
         .alignment(Alignment::Center),
         chunks[1],
@@ -843,17 +1056,17 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'stat
         let label = format!("{:.0}% of planned window", ratio * 100.0);
         frame.render_widget(
             Gauge::default()
-                .gauge_style(Style::default().fg(GREEN).bg(PANEL_2))
-                .label(Span::styled(label, Style::default().fg(TEXT)))
+                .gauge_style(Style::default().fg(CRIMSON).bg(PANEL_2))
+                .label(Span::styled(label, Style::default().fg(WHITE)))
                 .ratio(ratio.clamp(0.0, 1.0)),
             chunks[3],
         );
     } else {
-        let pulse = ((tick(app) % 20) as f64) / 20.0;
+        let pulse = ((tick(app) % 24) as f64) / 24.0;
         frame.render_widget(
             Gauge::default()
                 .gauge_style(Style::default().fg(AMBER).bg(PANEL_2))
-                .label(Span::styled("working…", Style::default().fg(TEXT)))
+                .label(Span::styled("working…", Style::default().fg(WHITE)))
                 .ratio(pulse),
             chunks[3],
         );
