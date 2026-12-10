@@ -1,5 +1,9 @@
 # WiFiStriker
 
+<p align="center">
+  <img src="assets/wifistriker-hero.png" alt="WiFiStriker enterprise wireless security assessment hero" width="100%">
+</p>
+
 WiFiStriker is a native Rust terminal application for repeatable, authorized
 Wi-Fi security assessments. It turns the usual sequence of adapter setup,
 passive discovery, capture, offline dictionary testing, cleanup, and reporting
