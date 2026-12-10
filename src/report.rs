@@ -55,7 +55,8 @@ Engagement ID: `{}`\n\n\
 ## Authorization and scope\n\n\
 - Operator: {}\n\
 - Authorization reference: {}\n\
-- Authorized scope: {}\n\n\
+- Authorized scope: {}\n\
+- Operator acknowledgment: written authorization confirmed; sole legal responsibility accepted\n\n\
 ## Target and evidence\n\n\
 - Interface: `{}`\n\
 - SSID: {}\n\
@@ -78,7 +79,11 @@ WiFiStriker performed passive discovery and capture only. It did not transmit \
 deauthentication frames or attempt to disconnect clients. A dictionary result \
 only establishes whether the supplied candidate list contained the passphrase; \
 failure to recover a key does not prove that the passphrase is strong. Captures \
-and reports must be retained and shared according to the engagement agreement.\n",
+and reports must be retained and shared according to the engagement agreement.\n\n\
+The operator acts independently and bears sole responsibility for authorization, \
+scope, legal compliance, and all consequences of use. The author and contributors \
+do not authorize misuse and disclaim liability to the maximum extent permitted by \
+applicable law. See DISCLAIMER.md in the WiFiStriker repository.\n",
         Utc::now().to_rfc3339(),
         engagement.engagement_id,
         engagement.operator,

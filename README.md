@@ -4,6 +4,26 @@
   <img src="assets/wifistriker-hero-v2.png" alt="WiFiStriker open source Rust wireless security assessment terminal" width="100%">
 </p>
 
+> [!CAUTION]
+> **AUTHORIZED USE AND SOLE USER RESPONSIBILITY**
+>
+> WiFiStriker is intended exclusively for lawful, ethical Wi-Fi security
+> testing on networks and devices that the user owns or has explicit written
+> authorization to assess. Each user acts independently and bears sole
+> responsibility for obtaining authorization, defining scope, complying with
+> all applicable laws and agreements, and for every action and consequence
+> arising from use or misuse. The author and contributors do not authorize,
+> direct, approve, or assume responsibility for unlawful or unauthorized use
+> and disclaim liability to the maximum extent permitted by applicable law.
+> Read the complete [Authorized Use and Liability Disclaimer](DISCLAIMER.md)
+> before downloading, installing, or using the application.
+
+The installed binary includes the same complete notice offline:
+
+```bash
+wifistriker --legal
+```
+
 WiFiStriker is a native Rust terminal application for repeatable, authorized
 Wi-Fi security assessments. It turns the usual sequence of adapter setup,
 passive discovery, capture, offline dictionary testing, cleanup, and reporting
@@ -12,10 +32,6 @@ into one guided workflow.
 It is intentionally receiver-only: WiFiStriker does **not** implement
 deauthentication, packet injection, client disconnection, WPS attacks, or
 router exploitation.
-
-> Use this software only on networks you own or have explicit written
-> permission to assess. The operator is responsible for scope, authorization,
-> evidence handling, and applicable law.
 
 ## Install with one command
 
@@ -63,7 +79,8 @@ Supported package-manager families are Debian/Ubuntu/Kali (`apt`), Fedora/RHEL
 WiFiStriker has several guardrails by design:
 
 1. Every engagement requires an authorization reference, scope description,
-   explicit confirmation, and the exact phrase `AUTHORIZED`.
+   explicit sole-responsibility acknowledgment, and the exact phrase
+   `AUTHORIZED`.
 2. Targets must come from the current passive discovery table.
 3. An interface carrying an active connection or the default route cannot be
    selected for monitor mode.
@@ -77,7 +94,8 @@ WiFiStriker has several guardrails by design:
    pinned SHA-256 digest matches.
 10. Quitting restores an active audit adapter before the program exits.
 
-See [SECURITY.md](SECURITY.md) for the threat model and responsible-use policy.
+See [DISCLAIMER.md](DISCLAIMER.md) for the complete legal notice and
+[SECURITY.md](SECURITY.md) for the threat model and responsible-use policy.
 
 ## Runtime requirements
 
@@ -203,4 +221,6 @@ The main modules are deliberately small and auditable:
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The license's warranty and liability disclaimer
+applies alongside the project's [Authorized Use and Liability
+Disclaimer](DISCLAIMER.md), subject to mandatory applicable law.

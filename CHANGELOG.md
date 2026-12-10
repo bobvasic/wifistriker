@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 — 2026-12-10
+
+- Added a prominent authorized-use and sole-user-responsibility notice.
+- Added a standalone legal disclaimer with assumption-of-risk, warranty,
+  liability, severability, and MIT-license relationship provisions.
+- Added explicit responsibility acknowledgment to the TUI, installer, CLI help,
+  engagement audit trail, and generated assessment reports.
+
 ## 0.2.0 — 2026-12-10
 
 - Added a five-list managed dictionary catalog to the Audit TUI.

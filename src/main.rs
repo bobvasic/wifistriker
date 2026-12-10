@@ -21,6 +21,8 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 
+const LEGAL_NOTICE: &str = include_str!("../DISCLAIMER.md");
+
 fn main() -> Result<()> {
     let data_dir = parse_args()?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -51,9 +53,13 @@ fn parse_args() -> Result<Option<PathBuf>> {
                 println!("wifistriker {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
+            "--legal" => {
+                println!("{LEGAL_NOTICE}");
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!(
-                    "WiFiStriker {}\n\nUSAGE:\n    wifistriker [--data-dir PATH]\n\nOPTIONS:\n    --data-dir PATH  Private engagement storage directory\n    -V, --version    Print version\n    -h, --help       Print help",
+                    "WiFiStriker {}\n\nAUTHORIZED USE ONLY\n    Use only on Wi-Fi networks and devices you own or have explicit written\n    authorization to assess. You assume sole legal responsibility for all use.\n    The author and contributors disclaim liability to the maximum extent\n    permitted by applicable law.\n\nUSAGE:\n    wifistriker [--data-dir PATH]\n\nOPTIONS:\n    --data-dir PATH  Private engagement storage directory\n    --legal          Print the complete legal disclaimer\n    -V, --version    Print version\n    -h, --help       Print help",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);

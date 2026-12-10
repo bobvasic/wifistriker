@@ -132,6 +132,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
 fi
 
+say "LEGAL NOTICE: authorized Wi-Fi testing only. You assume sole responsibility for all use."
+say "The author and contributors disclaim liability to the maximum extent permitted by law."
+say "Terms: https://github.com/$REPOSITORY/blob/main/DISCLAIMER.md"
+
 missing_commands() {
     missing=""
     for command_name in aircrack-ng airodump-ng curl ip iw nmcli pkexec timeout; do
@@ -268,3 +272,4 @@ fi
 installed_version=$("$PREFIX/bin/wifistriker" --version)
 say "Installed $installed_version"
 say "Run 'wifistriker' or open WiFiStriker from the application menu."
+say "Run 'wifistriker --legal' to display the complete embedded legal notice."

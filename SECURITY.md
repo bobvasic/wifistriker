@@ -1,11 +1,19 @@
 # Security and responsible use
 
+The complete authorized-use, user-responsibility, warranty, and liability terms
+are in [DISCLAIMER.md](DISCLAIMER.md). The author and contributors do not
+authorize or accept responsibility for unlawful or unauthorized use.
+
 ## Intended use
 
 WiFiStriker is for networks the operator owns or has explicit written
 authorization to assess. Authorization should identify the permitted SSIDs or
 BSSIDs, location, dates, techniques, evidence-retention rules, and responsible
 contacts.
+
+Every operator is solely responsible for verifying and documenting that
+authorization before using the application and for complying with applicable
+law, contracts, organizational policy, and engagement scope.
 
 The project intentionally excludes deauthentication, packet injection, client
 disruption, WPS attacks, credential spraying against online services, router

@@ -119,7 +119,10 @@ impl App {
     pub fn new(data_dir: Option<PathBuf>) -> Result<Self> {
         let store = EngagementStore::new(data_dir)?;
         let (sender, receiver) = mpsc::channel();
-        let mut logs = Vec::new();
+        let mut logs = vec![
+            "LEGAL NOTICE: authorized use only; operator accepts sole responsibility. Run wifistriker --legal for full terms."
+                .to_owned(),
+        ];
         let missing: Vec<_> = preflight()
             .into_iter()
             .filter_map(|(name, path)| path.is_none().then_some(name))

@@ -194,7 +194,7 @@ fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
     frame.render_widget(
         Paragraph::new(format!(
-            "{check} I confirm I have written permission for every selected target.   Space toggles · Enter creates"
+            "{check} Written permission confirmed; I accept sole legal responsibility.   Space · Enter"
         ))
         .style(
             Style::default()
@@ -221,9 +221,9 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, title: &'static str, value: &
 
 fn render_guardrail(frame: &mut Frame<'_>, area: Rect) {
     let text = if area.width < 90 {
-        "AUTHORIZED ONLY  /  PASSIVE ONLY  /  DEDICATED ADAPTER"
+        "AUTHORIZED ONLY  /  USER SOLELY RESPONSIBLE  /  AUTHOR DISCLAIMS LIABILITY"
     } else {
-        "AUTHORIZED TARGETS ONLY  /  NO DEAUTHENTICATION  /  DEDICATED ADAPTER REQUIRED"
+        "AUTHORIZED TARGETS ONLY  /  USER ASSUMES SOLE RESPONSIBILITY  /  AUTHOR DISCLAIMS LIABILITY TO MAXIMUM EXTENT"
     };
     frame.render_widget(
         Paragraph::new(text)

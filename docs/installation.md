@@ -23,12 +23,20 @@ The installer performs the complete setup:
 The Rust compiler, Cargo, development headers, and a repository checkout are
 not required.
 
+The installer displays the authorized-use and sole-user-responsibility notice.
+The complete disclaimer is embedded in every release binary and is available
+offline after installation:
+
+```bash
+wifistriker --legal
+```
+
 ## Install a specific release
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
   https://raw.githubusercontent.com/bobvasic/wifistriker/main/install.sh |
-  sh -s -- --release v0.2.0
+  sh -s -- --release v0.2.1
 ```
 
 ## Custom prefix

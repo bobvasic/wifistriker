@@ -73,7 +73,10 @@ impl EngagementStore {
             audit_elapsed_seconds: None,
             events: Vec::new(),
         };
-        engagement.add_event("engagement_created", "Authorization and scope recorded");
+        engagement.add_event(
+            "engagement_created",
+            "Written authorization confirmed; operator accepted sole responsibility",
+        );
         self.save(&engagement)?;
         Ok(engagement)
     }
