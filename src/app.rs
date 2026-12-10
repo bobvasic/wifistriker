@@ -1,0 +1,724 @@
+use crate::command::preflight;
+use crate::model::{AccessPoint, AuditResult, Engagement, RecoveredSecret, WirelessInterface};
+use crate::report::write_report;
+use crate::store::EngagementStore;
+use crate::workflow::{
+    self, audit, capture_handshake, enable_monitor_mode, passive_scan, restore_interface,
+};
+use anyhow::{Context, Result};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Authorize,
+    Adapter,
+    Discover,
+    Capture,
+    Audit,
+    Report,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 6] = [
+        Tab::Authorize,
+        Tab::Adapter,
+        Tab::Discover,
+        Tab::Capture,
+        Tab::Audit,
+        Tab::Report,
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Authorize => "1  Authorize",
+            Tab::Adapter => "2  Adapter",
+            Tab::Discover => "3  Discover",
+            Tab::Capture => "4  Capture",
+            Tab::Audit => "5  Audit",
+            Tab::Report => "6  Report",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum TaskMessage {
+    Inventory {
+        result: Result<Vec<WirelessInterface>, String>,
+        logs: Vec<String>,
+    },
+    Scan {
+        engagement: Engagement,
+        result: Result<Vec<AccessPoint>, String>,
+        logs: Vec<String>,
+        monitor_active: bool,
+    },
+    Capture {
+        engagement: Engagement,
+        result: Result<Vec<PathBuf>, String>,
+        logs: Vec<String>,
+    },
+    Audit {
+        engagement: Engagement,
+        result: Result<AuditResult, String>,
+        logs: Vec<String>,
+    },
+    Restore {
+        engagement: Engagement,
+        result: Result<(), String>,
+        logs: Vec<String>,
+    },
+}
+
+pub struct App {
+    pub tab: Tab,
+    pub should_quit: bool,
+    pub task_running: bool,
+    pub task_label: String,
+    pub status: String,
+    pub logs: Vec<String>,
+    pub operator: String,
+    pub authorization_reference: String,
+    pub scope_note: String,
+    pub authorization_phrase: String,
+    pub authorization_confirmed: bool,
+    pub authorization_field: usize,
+    pub engagement: Option<Engagement>,
+    pub interfaces: Vec<WirelessInterface>,
+    pub interface_index: usize,
+    pub access_points: Vec<AccessPoint>,
+    pub access_point_index: usize,
+    pub scan_duration: u64,
+    pub capture_duration: u64,
+    pub capture_path: String,
+    pub wordlist_path: String,
+    pub monitor_active: bool,
+    pub secret: Option<RecoveredSecret>,
+    pub store: EngagementStore,
+    sender: Sender<TaskMessage>,
+    receiver: Receiver<TaskMessage>,
+}
+
+impl App {
+    pub fn new(data_dir: Option<PathBuf>) -> Result<Self> {
+        let store = EngagementStore::new(data_dir)?;
+        let (sender, receiver) = mpsc::channel();
+        let mut logs = Vec::new();
+        let missing: Vec<_> = preflight()
+            .into_iter()
+            .filter_map(|(name, path)| path.is_none().then_some(name))
+            .collect();
+        if missing.is_empty() {
+            logs.push("Preflight passed. Required Linux wireless tools are available.".to_owned());
+        } else {
+            logs.push(format!("Missing required commands: {}", missing.join(", ")));
+        }
+        Ok(Self {
+            tab: Tab::Authorize,
+            should_quit: false,
+            task_running: false,
+            task_label: String::new(),
+            status: "Create an authorized engagement to begin.".to_owned(),
+            logs,
+            operator: String::new(),
+            authorization_reference: String::new(),
+            scope_note: String::new(),
+            authorization_phrase: String::new(),
+            authorization_confirmed: false,
+            authorization_field: 0,
+            engagement: None,
+            interfaces: Vec::new(),
+            interface_index: 0,
+            access_points: Vec::new(),
+            access_point_index: 0,
+            scan_duration: 60,
+            capture_duration: 1800,
+            capture_path: String::new(),
+            wordlist_path: String::new(),
+            monitor_active: false,
+            secret: None,
+            store,
+            sender,
+            receiver,
+        })
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.secret.is_some() {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                self.secret = None;
+                self.status = "Recovered value dismissed and cleared from memory.".to_owned();
+            }
+            return;
+        }
+        if matches!(key.code, KeyCode::Char('q'))
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c')))
+        {
+            if self.task_running {
+                self.fail("A task is running. Wait for its bounded timeout before quitting.");
+            } else {
+                self.should_quit = true;
+            }
+            return;
+        }
+        if let KeyCode::Char(character @ '1'..='6') = key.code {
+            self.tab = Tab::ALL[(character as u8 - b'1') as usize];
+            return;
+        }
+        match key.code {
+            KeyCode::Left if self.tab.index() > 0 => self.tab = Tab::ALL[self.tab.index() - 1],
+            KeyCode::Right if self.tab.index() + 1 < Tab::ALL.len() => {
+                self.tab = Tab::ALL[self.tab.index() + 1]
+            }
+            _ => match self.tab {
+                Tab::Authorize => self.handle_authorize(key),
+                Tab::Adapter => self.handle_adapter(key),
+                Tab::Discover => self.handle_discover(key),
+                Tab::Capture => self.handle_capture(key),
+                Tab::Audit => self.handle_audit(key),
+                Tab::Report => self.handle_report(key),
+            },
+        }
+    }
+
+    fn handle_authorize(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Tab | KeyCode::Down => {
+                self.authorization_field = (self.authorization_field + 1) % 5
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.authorization_field = (self.authorization_field + 4) % 5
+            }
+            KeyCode::Char(' ') if self.authorization_field == 4 => {
+                self.authorization_confirmed = !self.authorization_confirmed
+            }
+            KeyCode::Backspace if self.authorization_field < 4 => {
+                self.current_authorization_input().pop();
+            }
+            KeyCode::Char(character) if self.authorization_field < 4 => {
+                self.current_authorization_input().push(character)
+            }
+            KeyCode::Enter => {
+                if self.authorization_field == 4 {
+                    self.create_engagement();
+                } else {
+                    self.authorization_field += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn current_authorization_input(&mut self) -> &mut String {
+        match self.authorization_field {
+            0 => &mut self.operator,
+            1 => &mut self.authorization_reference,
+            2 => &mut self.scope_note,
+            _ => &mut self.authorization_phrase,
+        }
+    }
+
+    fn create_engagement(&mut self) {
+        if !self.authorization_confirmed {
+            self.fail("Confirm that you have written authorization.");
+            return;
+        }
+        if self.authorization_phrase.trim() != "AUTHORIZED" {
+            self.fail("Type AUTHORIZED exactly in the confirmation field.");
+            return;
+        }
+        match self.store.create(
+            &self.operator,
+            &self.authorization_reference,
+            &self.scope_note,
+        ) {
+            Ok(engagement) => {
+                self.logs
+                    .push(format!("Engagement created: {}", engagement.engagement_id));
+                self.status = format!("Active engagement: {}", engagement.engagement_id);
+                self.engagement = Some(engagement);
+                self.tab = Tab::Adapter;
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn handle_adapter(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('r') | KeyCode::Char('R') => self.spawn_inventory(),
+            KeyCode::Up => self.interface_index = self.interface_index.saturating_sub(1),
+            KeyCode::Down if self.interface_index + 1 < self.interfaces.len() => {
+                self.interface_index += 1
+            }
+            KeyCode::Enter => self.select_interface(),
+            _ => {}
+        }
+    }
+
+    fn spawn_inventory(&mut self) {
+        if !self.ready_for_task() {
+            return;
+        }
+        self.begin_task("Inspecting wireless adapters");
+        let sender = self.sender.clone();
+        thread::spawn(move || match workflow::inventory() {
+            Ok(output) => {
+                let _ = sender.send(TaskMessage::Inventory {
+                    result: Ok(output.value),
+                    logs: output.logs,
+                });
+            }
+            Err(error) => {
+                let _ = sender.send(TaskMessage::Inventory {
+                    result: Err(error.to_string()),
+                    logs: vec![],
+                });
+            }
+        });
+    }
+
+    fn select_interface(&mut self) {
+        let Some(interface) = self.interfaces.get(self.interface_index).cloned() else {
+            self.fail("Press R to refresh adapters, then select one.");
+            return;
+        };
+        if interface.is_default_route || interface.is_active_connection {
+            self.fail(format!(
+                "{} is carrying live connectivity. Select a disconnected dedicated adapter.",
+                interface.name
+            ));
+            return;
+        }
+        let Some(engagement) = self.engagement.as_mut() else {
+            self.fail("Create an authorized engagement first.");
+            return;
+        };
+        engagement.interface = Some(interface.name.clone());
+        engagement.original_mode = Some(interface.mode.clone());
+        engagement.add_event(
+            "interface_selected",
+            format!("{} ({})", interface.name, interface.mode),
+        );
+        if let Err(error) = self.store.save(engagement) {
+            self.fail(error);
+            return;
+        }
+        self.status = format!("Selected dedicated adapter: {}", interface.name);
+        self.tab = Tab::Discover;
+    }
+
+    fn handle_discover(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('s') | KeyCode::Char('S') => self.spawn_scan(),
+            KeyCode::Char('+') => self.scan_duration = (self.scan_duration + 15).min(900),
+            KeyCode::Char('-') => {
+                self.scan_duration = self.scan_duration.saturating_sub(15).max(15)
+            }
+            KeyCode::Up => self.access_point_index = self.access_point_index.saturating_sub(1),
+            KeyCode::Down if self.access_point_index + 1 < self.access_points.len() => {
+                self.access_point_index += 1
+            }
+            KeyCode::Enter => self.select_access_point(),
+            _ => {}
+        }
+    }
+
+    fn spawn_scan(&mut self) {
+        if !self.ready_for_task() {
+            return;
+        }
+        let Some(mut engagement) = self.engagement.clone() else {
+            self.fail("Create an engagement and select an adapter first.");
+            return;
+        };
+        if engagement.interface.is_none() {
+            self.fail("Select a dedicated adapter first.");
+            return;
+        }
+        self.begin_task("Passive discovery in progress");
+        let sender = self.sender.clone();
+        let store = self.store.clone();
+        let duration = self.scan_duration;
+        let was_active = self.monitor_active;
+        thread::spawn(move || {
+            let mut logs = Vec::new();
+            let mut monitor_active = was_active;
+            if !monitor_active {
+                match enable_monitor_mode(&mut engagement, &store) {
+                    Ok(output) => {
+                        logs.extend(output.logs);
+                        monitor_active = true;
+                    }
+                    Err(error) => {
+                        let _ = sender.send(TaskMessage::Scan {
+                            engagement,
+                            result: Err(error.to_string()),
+                            logs,
+                            monitor_active,
+                        });
+                        return;
+                    }
+                }
+            }
+            match passive_scan(&mut engagement, &store, duration) {
+                Ok(output) => {
+                    logs.extend(output.logs);
+                    let _ = sender.send(TaskMessage::Scan {
+                        engagement,
+                        result: Ok(output.value),
+                        logs,
+                        monitor_active,
+                    });
+                }
+                Err(error) => {
+                    let _ = sender.send(TaskMessage::Scan {
+                        engagement,
+                        result: Err(error.to_string()),
+                        logs,
+                        monitor_active,
+                    });
+                }
+            }
+        });
+    }
+
+    fn select_access_point(&mut self) {
+        let Some(target) = self.access_points.get(self.access_point_index).cloned() else {
+            self.fail("Press S to run passive discovery first.");
+            return;
+        };
+        let Some(engagement) = self.engagement.as_mut() else {
+            self.fail("Create an authorized engagement first.");
+            return;
+        };
+        engagement.target_bssid = Some(target.bssid.clone());
+        engagement.target_essid = Some(target.essid.clone());
+        engagement.target_channel = Some(target.channel);
+        engagement.add_event(
+            "target_selected",
+            format!(
+                "{}; {}; channel {}",
+                target.essid, target.bssid, target.channel
+            ),
+        );
+        if let Err(error) = self.store.save(engagement) {
+            self.fail(error);
+            return;
+        }
+        self.status = format!(
+            "Target: {} · {} · channel {}",
+            target.essid, target.bssid, target.channel
+        );
+        self.tab = Tab::Capture;
+    }
+
+    fn handle_capture(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('+') => self.capture_duration = (self.capture_duration + 60).min(7200),
+            KeyCode::Char('-') => {
+                self.capture_duration = self.capture_duration.saturating_sub(60).max(30)
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => self.spawn_capture(),
+            _ => {}
+        }
+    }
+
+    fn spawn_capture(&mut self) {
+        if !self.ready_for_task() {
+            return;
+        }
+        let Some(mut engagement) = self.engagement.clone() else {
+            self.fail("Create an engagement first.");
+            return;
+        };
+        self.begin_task("Passive handshake capture in progress");
+        let sender = self.sender.clone();
+        let store = self.store.clone();
+        let duration = self.capture_duration;
+        thread::spawn(
+            move || match capture_handshake(&mut engagement, &store, duration) {
+                Ok(output) => {
+                    let _ = sender.send(TaskMessage::Capture {
+                        engagement,
+                        result: Ok(output.value),
+                        logs: output.logs,
+                    });
+                }
+                Err(error) => {
+                    let _ = sender.send(TaskMessage::Capture {
+                        engagement,
+                        result: Err(error.to_string()),
+                        logs: vec![],
+                    });
+                }
+            },
+        );
+    }
+
+    fn handle_audit(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Backspace => {
+                self.wordlist_path.pop();
+            }
+            KeyCode::Enter => self.spawn_audit(),
+            KeyCode::Char(character) => self.wordlist_path.push(character),
+            _ => {}
+        }
+    }
+
+    fn spawn_audit(&mut self) {
+        if !self.ready_for_task() {
+            return;
+        }
+        let Some(mut engagement) = self.engagement.clone() else {
+            self.fail("Create an engagement first.");
+            return;
+        };
+        if self.capture_path.is_empty() || self.wordlist_path.is_empty() {
+            self.fail("A capture and wordlist path are required.");
+            return;
+        }
+        self.begin_task("Offline dictionary audit in progress");
+        let sender = self.sender.clone();
+        let store = self.store.clone();
+        let capture = expand_tilde(&self.capture_path);
+        let wordlist = expand_tilde(&self.wordlist_path);
+        thread::spawn(
+            move || match audit(&mut engagement, &store, &capture, &wordlist) {
+                Ok(output) => {
+                    let _ = sender.send(TaskMessage::Audit {
+                        engagement,
+                        result: Ok(output.value),
+                        logs: output.logs,
+                    });
+                }
+                Err(error) => {
+                    let _ = sender.send(TaskMessage::Audit {
+                        engagement,
+                        result: Err(error.to_string()),
+                        logs: vec![],
+                    });
+                }
+            },
+        );
+    }
+
+    fn handle_report(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('g') | KeyCode::Char('G') => self.generate_report(),
+            KeyCode::Char('x') | KeyCode::Char('X') => self.spawn_restore(),
+            _ => {}
+        }
+    }
+
+    fn generate_report(&mut self) {
+        let Some(engagement) = self.engagement.as_mut() else {
+            self.fail("Create an engagement first.");
+            return;
+        };
+        match write_report(engagement).and_then(|path| {
+            self.store.save(engagement)?;
+            Ok(path)
+        }) {
+            Ok(path) => {
+                self.status = format!("Redacted report: {}", path.display());
+                self.logs.push(self.status.clone());
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn spawn_restore(&mut self) {
+        if !self.ready_for_task() {
+            return;
+        }
+        if !self.monitor_active {
+            self.status = "Adapter is already in managed mode.".to_owned();
+            return;
+        }
+        let Some(mut engagement) = self.engagement.clone() else {
+            self.fail("No engagement adapter is available to restore.");
+            return;
+        };
+        self.begin_task("Restoring adapter to managed mode");
+        let sender = self.sender.clone();
+        let store = self.store.clone();
+        thread::spawn(move || match restore_interface(&mut engagement, &store) {
+            Ok(output) => {
+                let _ = sender.send(TaskMessage::Restore {
+                    engagement,
+                    result: Ok(()),
+                    logs: output.logs,
+                });
+            }
+            Err(error) => {
+                let _ = sender.send(TaskMessage::Restore {
+                    engagement,
+                    result: Err(error.to_string()),
+                    logs: vec![],
+                });
+            }
+        });
+    }
+
+    pub fn poll_tasks(&mut self) {
+        while let Ok(message) = self.receiver.try_recv() {
+            self.task_running = false;
+            self.task_label.clear();
+            match message {
+                TaskMessage::Inventory { result, logs } => {
+                    self.logs.extend(logs);
+                    match result {
+                        Ok(interfaces) => {
+                            self.interfaces = interfaces;
+                            self.interface_index = 0;
+                            self.status =
+                                format!("Found {} wireless interface(s).", self.interfaces.len());
+                        }
+                        Err(error) => self.fail(error),
+                    }
+                }
+                TaskMessage::Scan {
+                    engagement,
+                    result,
+                    logs,
+                    monitor_active,
+                } => {
+                    self.engagement = Some(engagement);
+                    self.monitor_active = monitor_active;
+                    self.logs.extend(logs);
+                    match result {
+                        Ok(access_points) => {
+                            self.access_points = access_points;
+                            self.access_point_index = 0;
+                            self.status = format!(
+                                "Passive discovery found {} AP(s).",
+                                self.access_points.len()
+                            );
+                        }
+                        Err(error) => self.fail(error),
+                    }
+                }
+                TaskMessage::Capture {
+                    engagement,
+                    result,
+                    logs,
+                } => {
+                    self.engagement = Some(engagement);
+                    self.logs.extend(logs);
+                    match result {
+                        Ok(captures) => {
+                            if let Some(latest) = captures.last() {
+                                self.capture_path = latest.display().to_string();
+                            }
+                            self.status = format!("Saved {} capture file(s).", captures.len());
+                            self.tab = Tab::Audit;
+                        }
+                        Err(error) => self.fail(error),
+                    }
+                }
+                TaskMessage::Audit {
+                    engagement,
+                    result,
+                    logs,
+                } => {
+                    self.engagement = Some(engagement);
+                    self.logs.extend(logs);
+                    match result {
+                        Ok(mut audit_result) => {
+                            if audit_result.recovered {
+                                let rate = audit_result
+                                    .keys_per_second
+                                    .map(|value| format!(" at {value:.2} k/s"))
+                                    .unwrap_or_default();
+                                self.status = format!(
+                                    "Passphrase recovered after {} guesses{}; value is shown once.",
+                                    audit_result
+                                        .guesses
+                                        .map(|value| value.to_string())
+                                        .unwrap_or_else(|| "an unknown number of".to_owned()),
+                                    rate,
+                                );
+                                self.secret = audit_result.secret.take();
+                            } else {
+                                self.status = audit_result.message;
+                            }
+                            self.tab = Tab::Report;
+                        }
+                        Err(error) => self.fail(error),
+                    }
+                }
+                TaskMessage::Restore {
+                    engagement,
+                    result,
+                    logs,
+                } => {
+                    self.engagement = Some(engagement);
+                    self.logs.extend(logs);
+                    match result {
+                        Ok(()) => {
+                            self.monitor_active = false;
+                            self.status = "Adapter restored to managed mode.".to_owned();
+                        }
+                        Err(error) => self.fail(error),
+                    }
+                }
+            }
+        }
+    }
+
+    fn begin_task(&mut self, label: &str) {
+        self.task_running = true;
+        self.task_label = label.to_owned();
+        self.status = label.to_owned();
+        self.logs.push(label.to_owned());
+    }
+
+    fn ready_for_task(&mut self) -> bool {
+        if self.task_running {
+            self.fail("Wait for the current task to finish.");
+            false
+        } else {
+            true
+        }
+    }
+
+    fn fail(&mut self, error: impl std::fmt::Display) {
+        let message = error.to_string();
+        self.status = format!("ERROR: {message}");
+        self.logs.push(self.status.clone());
+    }
+}
+
+fn expand_tilde(value: &str) -> PathBuf {
+    if value == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(value));
+    }
+    if let Some(relative) = value.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(relative);
+    }
+    PathBuf::from(value)
+}
+
+pub fn cleanup_on_exit(app: &mut App) -> Result<()> {
+    if !app.monitor_active {
+        return Ok(());
+    }
+    let engagement = app
+        .engagement
+        .as_mut()
+        .context("monitor mode is active but no engagement state exists")?;
+    restore_interface(engagement, &app.store)?;
+    app.monitor_active = false;
+    Ok(())
+}

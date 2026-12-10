@@ -1,0 +1,589 @@
+use crate::app::{App, Tab};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Clear, List, ListItem, Padding, Paragraph, Row, Table,
+    TableState, Tabs, Wrap,
+};
+
+const BG: Color = Color::Rgb(7, 17, 15);
+const PANEL: Color = Color::Rgb(12, 25, 22);
+const PANEL_2: Color = Color::Rgb(16, 35, 30);
+const LINE: Color = Color::Rgb(36, 73, 62);
+const GREEN: Color = Color::Rgb(108, 245, 186);
+const AMBER: Color = Color::Rgb(255, 201, 107);
+const TEXT: Color = Color::Rgb(215, 238, 230);
+const MUTED: Color = Color::Rgb(125, 163, 151);
+const RED: Color = Color::Rgb(255, 108, 122);
+
+pub fn draw(frame: &mut Frame<'_>, app: &App) {
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG)), area);
+    let compact = area.height < 32;
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if compact {
+            [
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Min(16),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ]
+        } else {
+            [
+                Constraint::Length(4),
+                Constraint::Length(3),
+                Constraint::Min(15),
+                Constraint::Length(9),
+                Constraint::Length(2),
+            ]
+        })
+        .split(area);
+    render_brand(frame, vertical[0], app);
+    render_tabs(frame, vertical[1], app);
+    render_main(frame, vertical[2], app);
+    render_log(frame, vertical[3], app);
+    render_footer(frame, vertical[4], app);
+    if let Some(secret) = &app.secret {
+        render_secret(frame, area, &secret.0);
+    }
+}
+
+fn bordered(title: &'static str) -> Block<'static> {
+    Block::default()
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(LINE))
+        .style(Style::default().bg(PANEL).fg(TEXT))
+        .padding(Padding::horizontal(1))
+}
+
+fn render_brand(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(30), Constraint::Length(22)])
+        .split(area.inner(Margin::new(1, 0)));
+    let mut title_lines = vec![Line::from(vec![
+        Span::styled(
+            "◉  WIFISTRIKER",
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   Rust assessment console", Style::default().fg(MUTED)),
+    ])];
+    if area.height > 3 {
+        title_lines.push(Line::from(Span::styled(
+            "Passive capture  ·  offline audit  ·  redacted evidence",
+            Style::default().fg(MUTED),
+        )));
+    }
+    let title = Text::from(title_lines);
+    frame.render_widget(Paragraph::new(title).block(bordered("CONSOLE")), columns[0]);
+    let badge = if app.task_running {
+        format!("●  {}", app.task_label.to_ascii_uppercase())
+    } else {
+        "●  SAFE MODE".to_owned()
+    };
+    frame.render_widget(
+        Paragraph::new(badge)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(if app.task_running { AMBER } else { GREEN }))
+            .block(bordered("STATE")),
+        columns[1],
+    );
+}
+
+fn render_tabs(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let compact_titles = [
+        "1 Auth",
+        "2 Adapter",
+        "3 Scan",
+        "4 Capture",
+        "5 Audit",
+        "6 Report",
+    ];
+    let titles = if area.width < 100 {
+        compact_titles
+            .iter()
+            .map(|title| Line::from(*title))
+            .collect::<Vec<_>>()
+    } else {
+        Tab::ALL
+            .iter()
+            .map(|tab| Line::from(tab.title()))
+            .collect::<Vec<_>>()
+    };
+    frame.render_widget(
+        Tabs::new(titles)
+            .select(app.tab.index())
+            .style(Style::default().fg(MUTED).bg(BG))
+            .highlight_style(
+                Style::default()
+                    .fg(GREEN)
+                    .bg(PANEL_2)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .divider(Span::styled(" │ ", Style::default().fg(LINE)))
+            .padding(" ", " "),
+        area,
+    );
+}
+
+fn render_main(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    match app.tab {
+        Tab::Authorize => render_authorize(frame, area, app),
+        Tab::Adapter => render_adapter(frame, area, app),
+        Tab::Discover => render_discover(frame, area, app),
+        Tab::Capture => render_capture(frame, area, app),
+        Tab::Audit => render_audit(frame, area, app),
+        Tab::Report => render_report(frame, area, app),
+    }
+}
+
+fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(1),
+        ])
+        .split(area.inner(Margin::new(2, u16::from(area.height > 18))));
+    render_input(
+        frame,
+        rows[0],
+        "Operator",
+        &app.operator,
+        app.authorization_field == 0,
+    );
+    render_input(
+        frame,
+        rows[1],
+        "Authorization reference",
+        &app.authorization_reference,
+        app.authorization_field == 1,
+    );
+    render_input(
+        frame,
+        rows[2],
+        "Authorized wireless scope",
+        &app.scope_note,
+        app.authorization_field == 2,
+    );
+    render_input(
+        frame,
+        rows[3],
+        "Confirmation — type AUTHORIZED",
+        &app.authorization_phrase,
+        app.authorization_field == 3,
+    );
+    let check = if app.authorization_confirmed {
+        "[✓]"
+    } else {
+        "[ ]"
+    };
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{check} I confirm I have written permission for every selected target.   Space toggles · Enter creates"
+        ))
+        .style(
+            Style::default()
+                .fg(if app.authorization_confirmed { GREEN } else { AMBER })
+                .bg(if app.authorization_field == 4 { PANEL_2 } else { PANEL }),
+        )
+        .block(bordered("AUTHORIZATION ASSERTION")),
+        rows[4],
+    );
+    render_guardrail(frame, rows[5]);
+}
+
+fn render_input(frame: &mut Frame<'_>, area: Rect, title: &'static str, value: &str, active: bool) {
+    let block =
+        bordered(title).border_style(Style::default().fg(if active { GREEN } else { LINE }));
+    let display = if value.is_empty() { "…" } else { value };
+    frame.render_widget(
+        Paragraph::new(display)
+            .style(Style::default().fg(if value.is_empty() { MUTED } else { TEXT }))
+            .block(block),
+        area,
+    );
+}
+
+fn render_guardrail(frame: &mut Frame<'_>, area: Rect) {
+    let text = if area.width < 90 {
+        "AUTHORIZED ONLY  /  PASSIVE ONLY  /  DEDICATED ADAPTER"
+    } else {
+        "AUTHORIZED TARGETS ONLY  /  NO DEAUTHENTICATION  /  DEDICATED ADAPTER REQUIRED"
+    };
+    frame.render_widget(
+        Paragraph::new(text)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(AMBER).add_modifier(Modifier::BOLD)),
+        area,
+    );
+}
+
+fn render_adapter(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(2),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new("R refreshes adapters · ↑/↓ selects · Enter confirms. Active/default-route interfaces are blocked.")
+            .style(Style::default().fg(MUTED))
+            .block(bordered("CONNECTIVITY PROTECTION")),
+        chunks[0],
+    );
+    let rows = app.interfaces.iter().map(|interface| {
+        Row::new(vec![
+            Cell::from(interface.name.clone()),
+            Cell::from(interface.phy.clone()),
+            Cell::from(interface.mode.clone()),
+            Cell::from(
+                interface
+                    .channel
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            Cell::from(if interface.is_default_route {
+                "default route"
+            } else if interface.is_active_connection {
+                "active link"
+            } else {
+                "ready"
+            }),
+        ])
+        .style(Style::default().fg(
+            if interface.is_default_route || interface.is_active_connection {
+                RED
+            } else {
+                TEXT
+            },
+        ))
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(20),
+            Constraint::Length(10),
+            Constraint::Length(12),
+            Constraint::Length(10),
+            Constraint::Length(15),
+        ],
+    )
+    .header(
+        Row::new(["Interface", "PHY", "Mode", "Channel", "Protection"])
+            .style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
+    )
+    .block(bordered("WIRELESS INTERFACES"))
+    .row_highlight_style(Style::default().bg(PANEL_2).fg(GREEN))
+    .highlight_symbol("▶ ");
+    let mut state = TableState::default();
+    if !app.interfaces.is_empty() {
+        state.select(Some(app.interface_index));
+    }
+    frame.render_stateful_widget(table, chunks[1], &mut state);
+    frame.render_widget(status_line(app), chunks[2]);
+}
+
+fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(2),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "S starts a passive {}s sweep · +/- adjusts duration · ↑/↓ selects · Enter sets target",
+            app.scan_duration
+        ))
+        .style(Style::default().fg(MUTED))
+        .block(bordered("PASSIVE DISCOVERY")),
+        chunks[0],
+    );
+    let rows = app.access_points.iter().map(|ap| {
+        Row::new(vec![
+            ap.power.to_string(),
+            ap.channel.to_string(),
+            ap.essid.clone(),
+            ap.bssid.clone(),
+            format!("{} {} {}", ap.privacy, ap.cipher, ap.authentication),
+            ap.beacons.to_string(),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(8),
+            Constraint::Length(5),
+            Constraint::Percentage(25),
+            Constraint::Length(19),
+            Constraint::Percentage(25),
+            Constraint::Length(10),
+        ],
+    )
+    .header(
+        Row::new(["Signal", "Ch", "SSID", "BSSID", "Security", "Beacons"])
+            .style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
+    )
+    .block(bordered("OBSERVED ACCESS POINTS"))
+    .row_highlight_style(Style::default().bg(PANEL_2).fg(GREEN))
+    .highlight_symbol("▶ ");
+    let mut state = TableState::default();
+    if !app.access_points.is_empty() {
+        state.select(Some(app.access_point_index));
+    }
+    frame.render_stateful_widget(table, chunks[1], &mut state);
+    frame.render_widget(status_line(app), chunks[2]);
+}
+
+fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let selected = app
+        .engagement
+        .as_ref()
+        .map(|engagement| {
+            format!(
+                "{} · {} · channel {}",
+                engagement.target_essid.as_deref().unwrap_or("No target"),
+                engagement.target_bssid.as_deref().unwrap_or("—"),
+                engagement
+                    .target_channel
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into())
+            )
+        })
+        .unwrap_or_else(|| "No target selected".into());
+    let content = vec![
+        Line::from(Span::styled("Selected target", Style::default().fg(MUTED))),
+        Line::from(Span::styled(
+            selected,
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(format!("Capture window: {} seconds", app.capture_duration)),
+        Line::from("+/- adjusts by 60 seconds · C or Enter starts"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Receiver-only: waits for a natural WPA handshake. No deauthentication frames are sent.",
+            Style::default().fg(AMBER),
+        )),
+        Line::from(""),
+        Line::from(format!(
+            "Latest capture: {}",
+            if app.capture_path.is_empty() {
+                "—"
+            } else {
+                &app.capture_path
+            }
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(content)
+            .wrap(Wrap { trim: true })
+            .block(bordered("PASSIVE HANDSHAKE CAPTURE")),
+        area,
+    );
+}
+
+fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),
+            Constraint::Length(4),
+            Constraint::Min(4),
+        ])
+        .split(area.inner(Margin::new(2, 1)));
+    frame.render_widget(
+        Paragraph::new(if app.capture_path.is_empty() {
+            "No capture selected"
+        } else {
+            &app.capture_path
+        })
+        .wrap(Wrap { trim: false })
+        .block(bordered("CAPTURE")),
+        chunks[0],
+    );
+    render_input(
+        frame,
+        chunks[1],
+        "WORDLIST PATH — type, Backspace edits, Enter starts",
+        &app.wordlist_path,
+        true,
+    );
+    frame.render_widget(
+        Paragraph::new(
+            "Supports plain .txt and compressed .gz lists. Compressed candidates are expanded into a private 0600 file and deleted immediately after the audit. Recovered credentials are shown once and never persisted.",
+        )
+        .style(Style::default().fg(MUTED))
+        .wrap(Wrap { trim: true })
+        .block(bordered("SECRET HANDLING")),
+        chunks[2],
+    );
+}
+
+fn render_report(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let engagement = app.engagement.as_ref();
+    let items = vec![
+        ListItem::new(format!(
+            "Engagement  {}",
+            engagement
+                .map(|item| item.engagement_id.as_str())
+                .unwrap_or("—")
+        )),
+        ListItem::new(format!(
+            "Target      {}",
+            engagement
+                .and_then(|item| item.target_essid.as_deref())
+                .unwrap_or("—")
+        )),
+        ListItem::new(format!(
+            "Audit       {}",
+            match engagement.and_then(|item| item.audit_recovered) {
+                Some(true) => "Recovered · credential redacted",
+                Some(false) => "Not recovered with supplied dictionary",
+                None => "Not run",
+            }
+        )),
+        ListItem::new(""),
+        ListItem::new("Enter or G generates a private Markdown report."),
+        ListItem::new("X restores the adapter to managed mode now."),
+        ListItem::new("Q exits and automatically restores an active monitor adapter."),
+    ];
+    frame.render_widget(
+        List::new(items)
+            .style(Style::default().fg(TEXT))
+            .block(bordered("REDACTED EVIDENCE PACKAGE")),
+        area,
+    );
+}
+
+fn status_line(app: &App) -> Paragraph<'_> {
+    let color = if app.status.starts_with("ERROR") {
+        RED
+    } else if app.task_running {
+        AMBER
+    } else {
+        GREEN
+    };
+    Paragraph::new(app.status.as_str())
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(color).add_modifier(Modifier::BOLD))
+}
+
+fn render_log(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let start = app.logs.len().saturating_sub(inner_height);
+    let lines = app.logs[start..]
+        .iter()
+        .map(|line| Line::from(Span::styled(line.as_str(), Style::default().fg(MUTED))))
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(bordered("LIVE ACTIVITY · sensitive values are redacted")),
+        area,
+    );
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let help = match app.tab {
+        Tab::Authorize => "Tab fields  Space confirm  Enter continue",
+        Tab::Adapter => "R refresh  ↑↓ select  Enter confirm",
+        Tab::Discover => "S scan  +/- duration  ↑↓ select  Enter target",
+        Tab::Capture => "C/Enter capture  +/- duration",
+        Tab::Audit => "Type path  Backspace edit  Enter audit",
+        Tab::Report => "G report  X restore",
+    };
+    let content = if area.width < 100 {
+        format!("  {help}  │  1–6 steps  ←/→ tabs  Q quit")
+    } else {
+        format!(
+            "  {help}    │    1–6 steps  ←/→ tabs  Q quit safely    │    {}",
+            app.status
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(content).style(Style::default().fg(MUTED).bg(PANEL_2)),
+        area,
+    );
+}
+
+fn render_secret(frame: &mut Frame<'_>, area: Rect, secret: &str) {
+    let popup = centered_rect(68, 11, area);
+    frame.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(Span::styled(
+            "PASSPHRASE RECOVERED",
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            secret,
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Shown once · never written to logs, state, or reports",
+            Style::default().fg(MUTED),
+        )),
+        Line::from("Press Enter or Esc to clear it from memory"),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).alignment(Alignment::Center).block(
+            Block::default()
+                .title(" SECRET RESULT ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .border_style(Style::default().fg(GREEN))
+                .style(Style::default().bg(PANEL_2).fg(TEXT))
+                .padding(Padding::uniform(1)),
+        ),
+        popup,
+    );
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let width = width.min(area.width.saturating_sub(2));
+    let height = height.min(area.height.saturating_sub(2));
+    Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn renders_standard_and_large_terminals() {
+        let temporary = tempfile::tempdir().unwrap();
+        let app = App::new(Some(temporary.path().to_owned())).unwrap();
+        for (width, height) in [(80, 24), (120, 40)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+        }
+    }
+}

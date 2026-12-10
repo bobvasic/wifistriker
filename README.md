@@ -1,0 +1,153 @@
+# WiFiStriker
+
+WiFiStriker is a native Rust terminal application for repeatable, authorized
+Wi-Fi security assessments. It turns the usual sequence of adapter setup,
+passive discovery, capture, offline dictionary testing, cleanup, and reporting
+into one guided workflow.
+
+It is intentionally receiver-only: WiFiStriker does **not** implement
+deauthentication, packet injection, client disconnection, WPS attacks, or
+router exploitation.
+
+> Use this software only on networks you own or have explicit written
+> permission to assess. The operator is responsible for scope, authorization,
+> evidence handling, and applicable law.
+
+## What it automates
+
+- Records the operator, written-authorization reference, and exact scope.
+- Detects Linux wireless interfaces and blocks selection of adapters carrying
+  an active connection or the default route.
+- Moves a dedicated adapter into monitor mode with visible, argument-safe
+  commands.
+- Runs bounded passive `airodump-ng` discovery across 2.4 and 5 GHz.
+- Lets the operator select an observed BSSID instead of typing arbitrary targets.
+- Pins a passive capture to that BSSID and channel while waiting for a natural
+  WPA authentication exchange.
+- Runs `aircrack-ng` offline against a plain or gzip-compressed dictionary.
+- Shows a recovered passphrase once, redacts it from activity logs, and zeroizes
+  the in-memory result when dismissed.
+- Restores the adapter to managed mode and returns it to NetworkManager.
+- Produces a private Markdown report with credentials redacted.
+
+## Safety properties
+
+WiFiStriker has several guardrails by design:
+
+1. Every engagement requires an authorization reference, scope description,
+   explicit confirmation, and the exact phrase `AUTHORIZED`.
+2. Targets must come from the current passive discovery table.
+3. An interface carrying an active connection or the default route cannot be
+   selected for monitor mode.
+4. Capture commands are bounded by `timeout` and never include deauthentication.
+5. Commands are executed as argument vectors, never through a shell.
+6. Engagement directories use mode `0700`; state and reports use `0600`.
+7. Recovered credentials are excluded from JSON state, logs, and reports.
+8. A compressed dictionary is expanded to a private temporary file and removed
+   immediately after the audit.
+9. Quitting restores an active audit adapter before the program exits.
+
+See [SECURITY.md](SECURITY.md) for the threat model and responsible-use policy.
+
+## Requirements
+
+- Linux
+- Rust 1.88 or newer (edition 2024)
+- A dedicated monitor-mode-capable Wi-Fi adapter
+- A PolicyKit authentication agent for `pkexec`
+- `aircrack-ng`, `airodump-ng`, `iw`, `ip`, and NetworkManager's `nmcli`
+
+On Ubuntu/Debian:
+
+```bash
+sudo apt update
+sudo apt install aircrack-ng iw iproute2 network-manager policykit-1
+```
+
+Do not launch the whole TUI as root. WiFiStriker uses `pkexec` only for the
+small set of commands that change interface state or capture raw 802.11 frames.
+
+## Build and run
+
+```bash
+git clone https://github.com/bobvasic/wifistriker.git
+cd wifistriker
+cargo build --release
+./target/release/wifistriker
+```
+
+Or install it for the current user:
+
+```bash
+cargo install --path .
+wifistriker
+```
+
+By default, engagement evidence is written under
+`~/.local/share/wifistriker/engagements`. To use another private location:
+
+```bash
+wifistriker --data-dir /secure/path/wifistriker
+```
+
+## TUI workflow
+
+The numbered tabs are also keyboard shortcuts:
+
+| Step | Purpose | Main controls |
+|---|---|---|
+| `1` Authorize | Record operator, approval, and scope | `Tab`, `Space`, `Enter` |
+| `2` Adapter | Inspect and select the dedicated adapter | `R`, `↑/↓`, `Enter` |
+| `3` Discover | Run a bounded passive AP sweep | `S`, `+/-`, `↑/↓`, `Enter` |
+| `4` Capture | Wait passively for a natural handshake | `C`/`Enter`, `+/-` |
+| `5` Audit | Enter the wordlist path and test offline | type path, `Enter` |
+| `6` Report | Generate evidence and restore adapter | `G`, `X` |
+
+Use `←/→` to change tabs and `Q` to quit safely. The application refuses to
+quit while a bounded scan/capture/audit task is still running, preventing an
+orphaned background capture process.
+
+## Evidence layout
+
+Each engagement gets a separate directory:
+
+```text
+engagements/<timestamp-id-scope>/
+├── engagement.json        # authorization, scope, state, event history
+├── scan-...-01.csv        # passive discovery output
+├── capture-...-01.cap     # packet capture; treat as sensitive
+├── capture-...-01.csv
+└── assessment-report.md   # redacted assessment report
+```
+
+Packet captures can contain identifiers and network traffic. Retain, transfer,
+and delete them according to the written engagement agreement.
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+```
+
+The main modules are deliberately small and auditable:
+
+- `app.rs` — event-driven workflow state and background tasks
+- `ui.rs` — Ratatui rendering only
+- `workflow.rs` — bounded system operations
+- `command.rs` — shell-free process execution
+- `parser.rs` — `iw`, airodump, and Aircrack parsing/redaction
+- `store.rs` / `report.rs` — private state and redacted evidence
+
+## Limitations
+
+- Passive handshake capture depends on a legitimate client naturally
+  authenticating and may take a long time or produce no usable handshake.
+- A dictionary miss does not prove a passphrase is strong.
+- `pkexec` behavior depends on the desktop/session PolicyKit agent.
+- The current release targets Linux and WPA/WPA2-Personal capture workflows.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

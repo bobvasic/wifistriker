@@ -1,0 +1,11 @@
+target/
+.idea/
+.vscode/
+engagements/
+*.cap
+*.pcap
+*.csv
+*.netxml
+*.log.csv
+*.key
+*.secrets
