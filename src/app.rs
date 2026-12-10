@@ -589,6 +589,23 @@ impl App {
 
     fn handle_report(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('p' | 'P') => {
+                let Some(e) = self
+                    .engagement
+                    .as_ref()
+                    .filter(|e| e.audit_recovered.is_some())
+                else {
+                    self.fail("Complete an audit before exporting its PDF.");
+                    return;
+                };
+                match crate::pdf::export(e) {
+                    Ok(path) => {
+                        self.status = format!("PDF saved: {}", path.display());
+                        self.logs.push(self.status.clone());
+                    }
+                    Err(error) => self.fail(error),
+                }
+            }
             KeyCode::Enter | KeyCode::Char('g') | KeyCode::Char('G') => self.generate_report(),
             KeyCode::Char('x') | KeyCode::Char('X') => self.spawn_restore(),
             _ => {}

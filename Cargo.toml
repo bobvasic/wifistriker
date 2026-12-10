@@ -1,6 +1,6 @@
 [package]
 name = "wifistriker"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Authorization-first terminal workflow for repeatable Wi-Fi security assessments"
 license = "MIT"
@@ -15,11 +15,14 @@ crossterm = "0.29"
 csv = "1.4"
 dirs = "6.0"
 flate2 = "1.1"
+printpdf = { version = "0.7", default-features = false }
 ratatui = "0.30.0"
 regex = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+tempfile = "3.24"
+textwrap = "0.16"
 uuid = { version = "1.20", features = ["v4"] }
 which = "8.0"
 zeroize = { version = "1.8", features = ["derive"] }

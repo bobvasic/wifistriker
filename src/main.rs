@@ -2,6 +2,7 @@ mod app;
 mod command;
 mod model;
 mod parser;
+mod pdf;
 mod report;
 mod store;
 mod ui;

@@ -547,6 +547,11 @@ fn render_report(frame: &mut Frame<'_>, area: Rect, app: &App) {
             }
         )),
         ListItem::new(""),
+        ListItem::new(if engagement.is_some_and(|e| e.audit_recovered.is_some()) {
+            "Create a PDF assessment report? Press P to save, or Q to finish."
+        } else {
+            "PDF export becomes available after the audit."
+        }),
         ListItem::new("Enter or G generates a private Markdown report."),
         ListItem::new("X restores the adapter to managed mode now."),
         ListItem::new("Q exits and automatically restores an active monitor adapter."),
@@ -594,7 +599,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Tab::Discover => "S scan  +/- duration  ↑↓ select  Enter target",
         Tab::Capture => "C/Enter capture  +/- duration",
         Tab::Audit => "Type path  Backspace edit  Enter audit",
-        Tab::Report => "G report  X restore",
+        Tab::Report => "P PDF  G Markdown  X restore",
     };
     let content = if area.width < 100 {
         format!("  {help}  │  1–6 steps  ←/→ tabs  Q quit")
