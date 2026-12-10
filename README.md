@@ -13,6 +13,28 @@ router exploitation.
 > permission to assess. The operator is responsible for scope, authorization,
 > evidence handling, and applicable law.
 
+## Install with one command
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/bobvasic/wifistriker/main/install.sh | sh
+```
+
+The installer asks for `sudo` when needed, detects x86-64 or ARM64, installs
+missing host wireless utilities through the Linux package manager, downloads a
+prebuilt static binary, verifies its SHA-256 checksum, and adds WiFiStriker to
+the application menu. Rust and Cargo are not required.
+
+After installation:
+
+```bash
+wifistriker
+```
+
+Supported package-manager families are Debian/Ubuntu/Kali (`apt`), Fedora/RHEL
+(`dnf`), Arch/Manjaro (`pacman`), and openSUSE (`zypper`). See
+[docs/installation.md](docs/installation.md) for options and uninstallation.
+
 ## What it automates
 
 - Records the operator, written-authorization reference, and exact scope.
@@ -49,15 +71,15 @@ WiFiStriker has several guardrails by design:
 
 See [SECURITY.md](SECURITY.md) for the threat model and responsible-use policy.
 
-## Requirements
+## Runtime requirements
 
 - Linux
-- Rust 1.88 or newer (edition 2024)
 - A dedicated monitor-mode-capable Wi-Fi adapter
 - A PolicyKit authentication agent for `pkexec`
 - `aircrack-ng`, `airodump-ng`, `iw`, `ip`, and NetworkManager's `nmcli`
 
-On Ubuntu/Debian:
+The one-command installer handles the software requirements. For manual
+installation on Ubuntu/Debian:
 
 ```bash
 sudo apt update
@@ -67,7 +89,7 @@ sudo apt install aircrack-ng iw iproute2 network-manager policykit-1
 Do not launch the whole TUI as root. WiFiStriker uses `pkexec` only for the
 small set of commands that change interface state or capture raw 802.11 frames.
 
-## Build and run
+## Build from source
 
 ```bash
 git clone https://github.com/bobvasic/wifistriker.git
@@ -82,6 +104,9 @@ Or install it for the current user:
 cargo install --path .
 wifistriker
 ```
+
+Building from source requires Rust 1.88 or newer. End users can use the
+one-command installer without Rust.
 
 By default, engagement evidence is written under
 `~/.local/share/wifistriker/engagements`. To use another private location:
@@ -129,6 +154,8 @@ and delete them according to the written engagement agreement.
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
+shellcheck install.sh scripts/test-installer.sh
+bash scripts/test-installer.sh
 ```
 
 The main modules are deliberately small and auditable:

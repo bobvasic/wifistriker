@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=WiFiStriker
+GenericName=Wireless Assessment Console
+Comment=Authorization-first Wi-Fi security assessment workflow
+Exec=@PREFIX@/bin/wifistriker
+Icon=wifistriker
+Terminal=true
+Categories=System;Security;
+Keywords=wifi;wireless;security;audit;monitor;
+StartupNotify=false

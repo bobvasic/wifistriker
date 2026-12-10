@@ -22,3 +22,11 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Tests
         run: cargo test --all-targets
+      - name: Installer checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck install.sh scripts/test-installer.sh
+          sh -n install.sh
+          bash -n scripts/test-installer.sh
+          bash scripts/test-installer.sh

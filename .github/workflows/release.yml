@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install static-linker toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Verify and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/release/wifistriker"
+          "$binary" --version
+          file "$binary"
+          if readelf -d "$binary" | grep -q '(NEEDED)'; then
+            echo "Release binary is dynamically linked" >&2
+            exit 1
+          fi
+          mkdir -p "dist/package-${{ matrix.target }}"
+          cp "$binary" "dist/package-${{ matrix.target }}/wifistriker"
+          cp packaging/wifistriker.desktop.in packaging/wifistriker.svg \
+            "dist/package-${{ matrix.target }}/"
+          archive="dist/wifistriker-${{ matrix.target }}.tar.gz"
+          tar -C "dist/package-${{ matrix.target }}" -czf "$archive" .
+          (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/wifistriker-${{ matrix.target }}.tar.gz
+            dist/wifistriker-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
