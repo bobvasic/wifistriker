@@ -5,7 +5,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, List, ListItem, Padding, Paragraph, Row, Table,
+    Block, BorderType, Borders, Cell, Clear, Gauge, List, ListItem, Padding, Paragraph, Row, Table,
     TableState, Tabs, Wrap,
 };
 
@@ -248,6 +248,11 @@ fn render_adapter(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .block(bordered("CONNECTIVITY PROTECTION")),
         chunks[0],
     );
+    if app.task_running {
+        render_task_panel(frame, chunks[1], app, "ADAPTER OPERATION — IN PROGRESS");
+        frame.render_widget(status_line(app), chunks[2]);
+        return;
+    }
     let rows = app.interfaces.iter().map(|interface| {
         Row::new(vec![
             Cell::from(interface.name.clone()),
@@ -318,39 +323,50 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .block(bordered("PASSIVE DISCOVERY")),
         chunks[0],
     );
-    let rows = app.access_points.iter().map(|ap| {
-        Row::new(vec![
-            ap.power.to_string(),
-            ap.channel.to_string(),
-            ap.essid.clone(),
-            ap.bssid.clone(),
-            format!("{} {} {}", ap.privacy, ap.cipher, ap.authentication),
-            ap.beacons.to_string(),
-        ])
-    });
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(8),
-            Constraint::Length(5),
-            Constraint::Percentage(25),
-            Constraint::Length(19),
-            Constraint::Percentage(25),
-            Constraint::Length(10),
-        ],
-    )
-    .header(
-        Row::new(["Signal", "Ch", "SSID", "BSSID", "Security", "Beacons"])
-            .style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
-    )
-    .block(bordered("OBSERVED ACCESS POINTS"))
-    .row_highlight_style(Style::default().bg(PANEL_2).fg(GREEN))
-    .highlight_symbol("▶ ");
-    let mut state = TableState::default();
-    if !app.access_points.is_empty() {
-        state.select(Some(app.access_point_index));
+    if app.task_running {
+        let title = if app.task_label.to_ascii_lowercase().contains("discover")
+            || app.task_label.to_ascii_lowercase().contains("scan")
+        {
+            "PASSIVE DISCOVERY — IN PROGRESS"
+        } else {
+            "OPERATION IN PROGRESS"
+        };
+        render_task_panel(frame, chunks[1], app, title);
+    } else {
+        let rows = app.access_points.iter().map(|ap| {
+            Row::new(vec![
+                ap.power.to_string(),
+                ap.channel.to_string(),
+                ap.essid.clone(),
+                ap.bssid.clone(),
+                format!("{} {} {}", ap.privacy, ap.cipher, ap.authentication),
+                ap.beacons.to_string(),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Percentage(25),
+                Constraint::Length(19),
+                Constraint::Percentage(25),
+                Constraint::Length(10),
+            ],
+        )
+        .header(
+            Row::new(["Signal", "Ch", "SSID", "BSSID", "Security", "Beacons"])
+                .style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
+        )
+        .block(bordered("OBSERVED ACCESS POINTS"))
+        .row_highlight_style(Style::default().bg(PANEL_2).fg(GREEN))
+        .highlight_symbol("▶ ");
+        let mut state = TableState::default();
+        if !app.access_points.is_empty() {
+            state.select(Some(app.access_point_index));
+        }
+        frame.render_stateful_widget(table, chunks[1], &mut state);
     }
-    frame.render_stateful_widget(table, chunks[1], &mut state);
     frame.render_widget(status_line(app), chunks[2]);
 }
 
@@ -370,6 +386,10 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
             )
         })
         .unwrap_or_else(|| "No target selected".into());
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(10), Constraint::Length(2)])
+        .split(area);
     let content = vec![
         Line::from(Span::styled("Selected target", Style::default().fg(MUTED))),
         Line::from(Span::styled(
@@ -394,17 +414,58 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
             }
         )),
     ];
-    frame.render_widget(
-        Paragraph::new(content)
-            .wrap(Wrap { trim: true })
-            .block(bordered("PASSIVE HANDSHAKE CAPTURE")),
-        area,
-    );
+    if app.task_running {
+        let body = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(9), Constraint::Min(8)])
+            .split(chunks[0]);
+        frame.render_widget(
+            Paragraph::new(content)
+                .wrap(Wrap { trim: true })
+                .block(bordered("PASSIVE HANDSHAKE CAPTURE")),
+            body[0],
+        );
+        render_task_panel(frame, body[1], app, "HANDSHAKE CAPTURE — IN PROGRESS");
+    } else {
+        frame.render_widget(
+            Paragraph::new(content)
+                .wrap(Wrap { trim: true })
+                .block(bordered("PASSIVE HANDSHAKE CAPTURE")),
+            chunks[0],
+        );
+    }
+    frame.render_widget(status_line(app), chunks[1]);
 }
 
 fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if app.audit_manual_edit {
         render_manual_audit(frame, area, app);
+        return;
+    }
+    if app.task_running {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(8),
+                Constraint::Length(2),
+            ])
+            .split(area.inner(Margin::new(1, 0)));
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Capture: {}",
+                if app.capture_path.is_empty() {
+                    "No capture selected"
+                } else {
+                    &app.capture_path
+                }
+            ))
+            .wrap(Wrap { trim: false })
+            .block(bordered("CAPTURE")),
+            chunks[0],
+        );
+        render_task_panel(frame, chunks[1], app, "AUDIT — IN PROGRESS");
+        frame.render_widget(status_line(app), chunks[2]);
         return;
     }
     let chunks = Layout::default()
@@ -564,6 +625,240 @@ fn render_report(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
+fn tick(app: &App) -> usize {
+    app.task_started_at
+        .map(|s| (s.elapsed().as_millis() / 180) as usize)
+        .unwrap_or(0)
+}
+
+fn spinner(tick: usize) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[tick % FRAMES.len()]
+}
+
+fn scan_art(tick: usize) -> Vec<String> {
+    let pulse = tick % 4;
+    let sweep = ["|", "/", "-", "\\", "|", "/", "-", "\\"][tick % 8];
+    let (a, b, c) = match pulse {
+        0 => (
+            " .       .       . ",
+            "   .   .   .   .   ",
+            "     .  . .  .     ",
+        ),
+        1 => (
+            "  .     . .     .  ",
+            "   .  .     .  .   ",
+            "    .    .    .    ",
+        ),
+        2 => (
+            "   .   .   .   .   ",
+            "  .   .     .   .  ",
+            " .      . .      . ",
+        ),
+        _ => (
+            "  .     . .     .  ",
+            "   .  .     .  .   ",
+            "    .    .    .    ",
+        ),
+    };
+    let r1 = match pulse {
+        0 => "          .  ~  .          ",
+        1 => "       .   ~ ~ ~   .       ",
+        2 => "    .    ~ ~ ~ ~ ~    .    ",
+        _ => "       .   ~ ~ ~   .       ",
+    };
+    let r2 = match pulse {
+        0 => "       .    (((    .       ",
+        1 => "    .     ((((((     .    ",
+        2 => "  .     ((((((((((     .  ",
+        _ => "    .     ((((((     .    ",
+    };
+    let r3 = match pulse {
+        0 => "    .     (( ◉ ))     .    ",
+        1 => "  .     (((  ◉  )))     .  ",
+        2 => " .    ((((   ◉   ))))    . ",
+        _ => "  .     (((  ◉  )))     .  ",
+    };
+    let r4 = match pulse {
+        0 => "       .    )))    .       ",
+        1 => "    .     ))))))     .    ",
+        2 => "  .     ))))))))))     .  ",
+        _ => "    .     ))))))     .    ",
+    };
+    let r5 = match pulse {
+        0 => "          '  ~  '          ",
+        1 => "       '   ~ ~ ~   '       ",
+        2 => "    '    ~ ~ ~ ~ ~    '    ",
+        _ => "       '   ~ ~ ~   '       ",
+    };
+    vec![
+        format!("      {a}"),
+        format!("    {r1}"),
+        format!("  {r2}"),
+        format!("{r3}  sweep {sweep}"),
+        format!("  {r4}"),
+        format!("    {r5}"),
+        format!("      {b}"),
+        format!("        {c}"),
+    ]
+}
+
+fn capture_art(tick: usize) -> Vec<String> {
+    let phase = tick % 6;
+    let left = match phase {
+        0 => " ))      ",
+        1 => " )))     ",
+        2 => " ))))    ",
+        3 => "  )))    ",
+        4 => " )))) )  ",
+        _ => "  )))    ",
+    };
+    let mid = match phase {
+        0 => "  ·  ·  ",
+        1 => " ·  · · ",
+        2 => "·  ·  · ",
+        3 => " · ·  · ",
+        4 => "·  · ·  ",
+        _ => "  ·  ·  ",
+    };
+    let right = match phase {
+        0 => "      (( ",
+        1 => "     ((( ",
+        2 => "    (((( ",
+        3 => "    (((  ",
+        4 => "  ( (((( ",
+        _ => "    (((  ",
+    };
+    let lock = match phase {
+        0 | 3 => "  [ handshake? ]  ",
+        1 | 4 => "  [ listening… ]  ",
+        _ => "  [ eapol wait ]  ",
+    };
+    vec![
+        "   ╭──────────╮                         ╭──────────╮   ".to_owned(),
+        format!("   │   AP ◉   │{left}{mid}{right}│   ◉ STA  │   "),
+        format!("   │  target  │~~~~~~~~{lock}~~~~~~~~│  client  │   "),
+        "   ╰──────────╯                         ╰──────────╯   ".to_owned(),
+        "                                                       ".to_owned(),
+        "        passive monitor · no deauth · receiver only    ".to_owned(),
+    ]
+}
+
+fn generic_art(tick: usize) -> Vec<String> {
+    let dots = ".".repeat((tick % 4) + 1);
+    vec![
+        "   ╭──────────────────────────────────────────────╮   ".to_owned(),
+        format!(
+            "   │   {}  operation in progress{:<16}│   ",
+            spinner(tick),
+            dots
+        ),
+        "   ╰──────────────────────────────────────────────╯   ".to_owned(),
+    ]
+}
+
+fn task_art(app: &App) -> Vec<String> {
+    let t = tick(app);
+    let label = app.task_label.to_ascii_lowercase();
+    if label.contains("scan") || label.contains("discover") {
+        scan_art(t)
+    } else if label.contains("capture") || label.contains("handshake") {
+        capture_art(t)
+    } else {
+        generic_art(t)
+    }
+}
+
+fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'static str) {
+    let block = bordered(title).border_style(Style::default().fg(AMBER));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 6 || inner.width < 20 {
+        frame.render_widget(
+            Paragraph::new(format!("{} {}", spinner(tick(app)), app.task_detail))
+                .style(Style::default().fg(AMBER))
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(6),
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let art = task_art(app);
+    let art_lines = art
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, Style::default().fg(GREEN))))
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(art_lines)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(GREEN)),
+        chunks[0],
+    );
+
+    let elapsed = app.task_elapsed_secs();
+    let stage = app.task_phase().to_ascii_uppercase();
+    let eta = app
+        .task_eta_secs()
+        .map(|s| format!("  ·  ETA ~{s}s"))
+        .unwrap_or_else(|| "  ·  ETA unknown".to_owned());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("{}  {stage}", spinner(tick(app))),
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  elapsed {elapsed}s{eta}"),
+                Style::default().fg(MUTED),
+            ),
+        ]))
+        .alignment(Alignment::Center),
+        chunks[1],
+    );
+
+    let detail = if app.task_detail.is_empty() {
+        app.status.as_str()
+    } else {
+        app.task_detail.as_str()
+    };
+    frame.render_widget(
+        Paragraph::new(detail)
+            .style(Style::default().fg(TEXT))
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
+        chunks[2],
+    );
+
+    if let Some(ratio) = app.task_progress_ratio() {
+        let label = format!("{:.0}% of planned window", ratio * 100.0);
+        frame.render_widget(
+            Gauge::default()
+                .gauge_style(Style::default().fg(GREEN).bg(PANEL_2))
+                .label(Span::styled(label, Style::default().fg(TEXT)))
+                .ratio(ratio.clamp(0.0, 1.0)),
+            chunks[3],
+        );
+    } else {
+        let pulse = ((tick(app) % 20) as f64) / 20.0;
+        frame.render_widget(
+            Gauge::default()
+                .gauge_style(Style::default().fg(AMBER).bg(PANEL_2))
+                .label(Span::styled("working…", Style::default().fg(TEXT)))
+                .ratio(pulse),
+            chunks[3],
+        );
+    }
+}
 fn status_line(app: &App) -> Paragraph<'_> {
     let color = if app.status.starts_with("ERROR") {
         RED
@@ -572,7 +867,21 @@ fn status_line(app: &App) -> Paragraph<'_> {
     } else {
         GREEN
     };
-    Paragraph::new(app.status.as_str())
+    let status = if app.task_running {
+        let elapsed = app.task_elapsed_secs();
+        let eta = app
+            .task_eta_secs()
+            .map(|s| format!(" · ETA ~{s}s"))
+            .unwrap_or_default();
+        format!(
+            "{} {}  ·  elapsed {elapsed}s{eta}",
+            spinner(tick(app)),
+            app.status
+        )
+    } else {
+        app.status.clone()
+    };
+    Paragraph::new(status)
         .alignment(Alignment::Center)
         .style(Style::default().fg(color).add_modifier(Modifier::BOLD))
 }

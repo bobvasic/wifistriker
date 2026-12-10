@@ -11,6 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -89,6 +90,9 @@ pub struct App {
     pub should_quit: bool,
     pub task_running: bool,
     pub task_label: String,
+    pub task_detail: String,
+    pub task_started_at: Option<Instant>,
+    pub task_total_secs: Option<u64>,
     pub status: String,
     pub logs: Vec<String>,
     pub operator: String,
@@ -137,6 +141,9 @@ impl App {
             should_quit: false,
             task_running: false,
             task_label: String::new(),
+            task_detail: String::new(),
+            task_started_at: None,
+            task_total_secs: None,
             status: "Create an authorized engagement to begin.".to_owned(),
             logs,
             operator: String::new(),
@@ -285,7 +292,11 @@ impl App {
         if !self.ready_for_task() {
             return;
         }
-        self.begin_task("Inspecting wireless adapters");
+        self.begin_task_with(
+            "Inspecting wireless adapters",
+            "Enumerating wireless adapters and checking connectivity guards (ip/iw/nmcli).",
+            None,
+        );
         let sender = self.sender.clone();
         thread::spawn(move || match workflow::inventory() {
             Ok(output) => {
@@ -361,11 +372,20 @@ impl App {
             self.fail("Select a dedicated adapter first.");
             return;
         }
-        self.begin_task("Passive discovery in progress");
-        let sender = self.sender.clone();
-        let store = self.store.clone();
         let duration = self.scan_duration;
         let was_active = self.monitor_active;
+        let stage = if was_active {
+            "Passive discovery sweep in progress"
+        } else {
+            "Preparing adapter for passive discovery (monitor mode + scan)"
+        };
+        let detail = format!(
+            "{stage}: band abg, duration {duration}s, output prefix {} (no deauth, receiver-only).",
+            engagement.workspace.display()
+        );
+        self.begin_task_with("Passive discovery in progress", detail, Some(duration));
+        let sender = self.sender.clone();
+        let store = self.store.clone();
         thread::spawn(move || {
             let mut logs = Vec::new();
             let mut monitor_active = was_active;
@@ -457,10 +477,27 @@ impl App {
             self.fail("Create an engagement first.");
             return;
         };
-        self.begin_task("Passive handshake capture in progress");
+        let duration = self.capture_duration;
+        let detail = format!(
+            "Passive handshake capture in progress: target {} ({}) channel {}, duration {}s; listening for a natural WPA handshake (no deauth).",
+            engagement
+                .target_essid
+                .as_deref()
+                .unwrap_or("selected target"),
+            engagement.target_bssid.as_deref().unwrap_or("—"),
+            engagement
+                .target_channel
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into()),
+            duration
+        );
+        self.begin_task_with(
+            "Passive handshake capture in progress",
+            detail,
+            Some(duration),
+        );
         let sender = self.sender.clone();
         let store = self.store.clone();
-        let duration = self.capture_duration;
         thread::spawn(
             move || match capture_handshake(&mut engagement, &store, duration) {
                 Ok(output) => {
@@ -514,7 +551,14 @@ impl App {
             return;
         }
         let spec = TOP_WORDLISTS[self.wordlist_index];
-        self.begin_task(&format!("Preparing {}", spec.name));
+        self.begin_task_with(
+            &format!("Preparing {}", spec.name),
+            format!(
+                "Preparing managed wordlist {}: verifying cache or downloading/verifying SHA-256 before use.",
+                spec.name
+            ),
+            None,
+        );
         let sender = self.sender.clone();
         let store = self.store.clone();
         thread::spawn(move || {
@@ -564,7 +608,18 @@ impl App {
                 .map(|name| name.to_string_lossy().into_owned());
             engagement.audit_wordlist_sha256 = None;
         }
-        self.begin_task("Offline dictionary audit in progress");
+        let detail = format!(
+            "Offline dictionary audit in progress: capture {}, wordlist {}, engine aircrack-ng (local CPU; recovered credentials are never persisted).",
+            capture
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("capture"),
+            wordlist
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("wordlist")
+        );
+        self.begin_task_with("Offline dictionary audit in progress", detail, None);
         let sender = self.sender.clone();
         let store = self.store.clone();
         thread::spawn(
@@ -641,7 +696,11 @@ impl App {
             self.fail("No engagement adapter is available to restore.");
             return;
         };
-        self.begin_task("Restoring adapter to managed mode");
+        self.begin_task_with(
+            "Restoring adapter to managed mode",
+            "Restoring adapter to managed mode and returning NetworkManager control.",
+            None,
+        );
         let sender = self.sender.clone();
         let store = self.store.clone();
         thread::spawn(move || match restore_interface(&mut engagement, &store) {
@@ -664,8 +723,7 @@ impl App {
 
     pub fn poll_tasks(&mut self) {
         while let Ok(message) = self.receiver.try_recv() {
-            self.task_running = false;
-            self.task_label.clear();
+            self.clear_task();
             match message {
                 TaskMessage::Inventory { result, logs } => {
                     self.logs.extend(logs);
@@ -786,11 +844,59 @@ impl App {
         }
     }
 
-    fn begin_task(&mut self, label: &str) {
+    fn begin_task_with(&mut self, label: &str, detail: impl Into<String>, total_secs: Option<u64>) {
+        let detail = detail.into();
         self.task_running = true;
         self.task_label = label.to_owned();
-        self.status = label.to_owned();
-        self.logs.push(label.to_owned());
+        self.task_detail = detail.clone();
+        self.task_started_at = Some(Instant::now());
+        self.task_total_secs = total_secs;
+        self.status = detail.clone();
+        self.logs.push(detail);
+    }
+
+    pub fn task_elapsed_secs(&self) -> u64 {
+        self.task_started_at
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn task_eta_secs(&self) -> Option<u64> {
+        let total = self.task_total_secs?;
+        Some(total.saturating_sub(self.task_elapsed_secs()))
+    }
+
+    pub fn task_progress_ratio(&self) -> Option<f64> {
+        let total = self.task_total_secs? as f64;
+        if total <= 0.0 {
+            return None;
+        }
+        Some((self.task_elapsed_secs() as f64 / total).min(1.0))
+    }
+
+    pub fn task_phase(&self) -> &'static str {
+        let label = self.task_label.to_ascii_lowercase();
+        if label.contains("scan") || label.contains("discover") {
+            "scanning"
+        } else if label.contains("capture") || label.contains("handshake") {
+            "capturing"
+        } else if label.contains("audit") || label.contains("dictionary") {
+            "auditing"
+        } else if label.contains("wordlist") || label.contains("download") {
+            "preparing"
+        } else if label.contains("restor") {
+            "restoring"
+        } else {
+            "working"
+        }
+    }
+
+    fn clear_task(&mut self) {
+        self.task_running = false;
+        self.task_label.clear();
+        self.task_detail.clear();
+        self.task_started_at = None;
+        self.task_total_secs = None;
     }
 
     fn ready_for_task(&mut self) -> bool {
