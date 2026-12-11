@@ -67,6 +67,11 @@ enum TaskMessage {
         result: Result<Vec<PathBuf>, String>,
         logs: Vec<String>,
     },
+    ValidateCapture {
+        engagement: Engagement,
+        result: Result<crate::model::CaptureValidation, String>,
+        logs: Vec<String>,
+    },
     Audit {
         engagement: Engagement,
         result: Result<AuditResult, String>,
@@ -96,8 +101,12 @@ pub struct App {
     pub status: String,
     pub logs: Vec<String>,
     pub operator: String,
+    pub operator_contact: String,
     pub authorization_reference: String,
     pub scope_note: String,
+    pub authorized_window: String,
+    pub in_scope_targets: String,
+    pub rules_of_engagement: String,
     pub authorization_phrase: String,
     pub authorization_confirmed: bool,
     pub authorization_field: usize,
@@ -147,8 +156,12 @@ impl App {
             status: "Create an authorized engagement to begin.".to_owned(),
             logs,
             operator: String::new(),
+            operator_contact: String::new(),
             authorization_reference: String::new(),
             scope_note: String::new(),
+            authorized_window: String::new(),
+            in_scope_targets: String::new(),
+            rules_of_engagement: String::new(),
             authorization_phrase: String::new(),
             authorization_confirmed: false,
             authorization_field: 0,
@@ -173,9 +186,22 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         if self.secret.is_some() {
-            if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
-                self.secret = None;
-                self.status = "Recovered value dismissed and cleared from memory.".to_owned();
+            match key.code {
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('C') => {
+                    self.secret = None;
+                    self.status = "Recovered value dismissed and cleared from memory.".to_owned();
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if let Some(secret) = &self.secret {
+                        copy_to_clipboard(&secret.0);
+                        self.status = "Recovered passphrase copied to clipboard (session memory will clear on dismiss).".to_owned();
+                        self.logs.push(
+                            "Recovered passphrase copied to clipboard by operator request."
+                                .to_owned(),
+                        );
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -217,22 +243,22 @@ impl App {
     fn handle_authorize(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Tab | KeyCode::Down => {
-                self.authorization_field = (self.authorization_field + 1) % 5
+                self.authorization_field = (self.authorization_field + 1) % 9
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.authorization_field = (self.authorization_field + 4) % 5
+                self.authorization_field = (self.authorization_field + 8) % 9
             }
-            KeyCode::Char(' ') if self.authorization_field == 4 => {
+            KeyCode::Char(' ') if self.authorization_field == 8 => {
                 self.authorization_confirmed = !self.authorization_confirmed
             }
-            KeyCode::Backspace if self.authorization_field < 4 => {
+            KeyCode::Backspace if self.authorization_field < 8 => {
                 self.current_authorization_input().pop();
             }
-            KeyCode::Char(character) if self.authorization_field < 4 => {
+            KeyCode::Char(character) if self.authorization_field < 8 => {
                 self.current_authorization_input().push(character)
             }
             KeyCode::Enter => {
-                if self.authorization_field == 4 {
+                if self.authorization_field == 8 {
                     self.create_engagement();
                 } else {
                     self.authorization_field += 1;
@@ -245,8 +271,12 @@ impl App {
     fn current_authorization_input(&mut self) -> &mut String {
         match self.authorization_field {
             0 => &mut self.operator,
-            1 => &mut self.authorization_reference,
-            2 => &mut self.scope_note,
+            1 => &mut self.operator_contact,
+            2 => &mut self.authorization_reference,
+            3 => &mut self.scope_note,
+            4 => &mut self.authorized_window,
+            5 => &mut self.in_scope_targets,
+            6 => &mut self.rules_of_engagement,
             _ => &mut self.authorization_phrase,
         }
     }
@@ -262,8 +292,12 @@ impl App {
         }
         match self.store.create(
             &self.operator,
+            &self.operator_contact,
             &self.authorization_reference,
             &self.scope_note,
+            &self.authorized_window,
+            &self.in_scope_targets,
+            &self.rules_of_engagement,
         ) {
             Ok(engagement) => {
                 self.logs
@@ -380,7 +414,7 @@ impl App {
             "Preparing adapter for passive discovery (monitor mode + scan)"
         };
         let detail = format!(
-            "{stage}: band abg, duration {duration}s, output prefix {} (no deauth, receiver-only).",
+            "{stage}: band abg, duration {duration}s, output prefix {} (passive/receiver-only; no deauth, no injection).",
             engagement.workspace.display()
         );
         self.begin_task_with("Passive discovery in progress", detail, Some(duration));
@@ -437,13 +471,25 @@ impl App {
             self.fail("Create an authorized engagement first.");
             return;
         };
+        let scope = engagement.in_scope_targets.to_ascii_lowercase();
+        let bssid = target.bssid.to_ascii_lowercase();
+        let essid = target.essid.to_ascii_lowercase();
+        let in_scope = scope.contains(&bssid)
+            || (!essid.is_empty() && essid != "<hidden>" && scope.contains(&essid));
+        if !in_scope {
+            self.fail(format!(
+                "Selected target {} ({}) is not listed in engagement in-scope targets. Update the engagement scope before proceeding.",
+                target.essid, target.bssid
+            ));
+            return;
+        }
         engagement.target_bssid = Some(target.bssid.clone());
         engagement.target_essid = Some(target.essid.clone());
         engagement.target_channel = Some(target.channel);
         engagement.add_event(
             "target_selected",
             format!(
-                "{}; {}; channel {}",
+                "{}; {}; channel {} (confirmed in-scope)",
                 target.essid, target.bssid, target.channel
             ),
         );
@@ -452,7 +498,7 @@ impl App {
             return;
         }
         self.status = format!(
-            "Target: {} · {} · channel {}",
+            "Target: {} · {} · channel {} (in scope)",
             target.essid, target.bssid, target.channel
         );
         self.tab = Tab::Capture;
@@ -464,6 +510,7 @@ impl App {
             KeyCode::Char('-') => {
                 self.capture_duration = self.capture_duration.saturating_sub(60).max(30)
             }
+            KeyCode::Char('v') | KeyCode::Char('V') => self.spawn_capture_validation(),
             KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => self.spawn_capture(),
             _ => {}
         }
@@ -479,7 +526,7 @@ impl App {
         };
         let duration = self.capture_duration;
         let detail = format!(
-            "Passive handshake capture in progress: target {} ({}) channel {}, duration {}s; listening for a natural WPA handshake (no deauth).",
+            "Passive handshake capture in progress: target {} ({}) channel {}, duration {}s; listening for a natural WPA handshake (no deauth/injection).",
             engagement
                 .target_essid
                 .as_deref()
@@ -518,6 +565,46 @@ impl App {
         );
     }
 
+    fn spawn_capture_validation(&mut self) {
+        if !self.ready_for_task() {
+            return;
+        }
+        let Some(mut engagement) = self.engagement.clone() else {
+            self.fail("Create an engagement first.");
+            return;
+        };
+        if self.capture_path.is_empty() {
+            self.fail("Select or capture a .cap file first.");
+            return;
+        }
+        let capture = expand_tilde(&self.capture_path);
+        let detail = format!(
+            "Validating capture for WPA handshake/EAPOL evidence: {}",
+            capture.display()
+        );
+        self.begin_task_with("Validating capture handshake", detail, None);
+        let sender = self.sender.clone();
+        let store = self.store.clone();
+        thread::spawn(move || {
+            match workflow::validate_capture(&mut engagement, &store, &capture) {
+                Ok(output) => {
+                    let _ = sender.send(TaskMessage::ValidateCapture {
+                        engagement,
+                        result: Ok(output.value),
+                        logs: output.logs,
+                    });
+                }
+                Err(error) => {
+                    let _ = sender.send(TaskMessage::ValidateCapture {
+                        engagement,
+                        result: Err(error.to_string()),
+                        logs: vec![],
+                    });
+                }
+            }
+        });
+    }
+
     fn handle_audit(&mut self, key: KeyEvent) {
         if self.audit_manual_edit {
             match key.code {
@@ -537,6 +624,8 @@ impl App {
                 self.wordlist_index += 1
             }
             KeyCode::Char('d') | KeyCode::Char('D') => self.spawn_wordlist_download(false),
+            KeyCode::Char('v') | KeyCode::Char('V') => self.spawn_capture_validation(),
+            KeyCode::Char('l') | KeyCode::Char('L') => self.select_latest_capture(),
             KeyCode::Char('m') | KeyCode::Char('M') => {
                 self.audit_manual_edit = true;
                 self.status = "Manual wordlist path entry enabled.".to_owned();
@@ -594,6 +683,10 @@ impl App {
             self.fail("A capture and wordlist path are required.");
             return;
         }
+        if engagement.capture_handshake_validated == Some(false) {
+            self.fail("Selected capture has no validated WPA handshake. Capture/validate a handshake before auditing.");
+            return;
+        }
         let capture = expand_tilde(&self.capture_path);
         let wordlist = expand_tilde(&self.wordlist_path);
         if let Some(spec) = TOP_WORDLISTS
@@ -609,7 +702,7 @@ impl App {
             engagement.audit_wordlist_sha256 = None;
         }
         let detail = format!(
-            "Offline dictionary audit in progress: capture {}, wordlist {}, engine aircrack-ng (local CPU; recovered credentials are never persisted).",
+            "Offline dictionary audit in progress: capture {}, wordlist {}, engine aircrack-ng (local CPU; recovered credentials are shown to the operator and recorded in engagement evidence).",
             capture
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -770,8 +863,25 @@ impl App {
                             if let Some(latest) = captures.last() {
                                 self.capture_path = latest.display().to_string();
                             }
-                            self.status = format!("Saved {} capture file(s).", captures.len());
+                            self.status = format!(
+                                "Saved {} capture file(s). Press V to validate handshake before audit.",
+                                captures.len()
+                            );
                             self.tab = Tab::Audit;
+                        }
+                        Err(error) => self.fail(error),
+                    }
+                }
+                TaskMessage::ValidateCapture {
+                    engagement,
+                    result,
+                    logs,
+                } => {
+                    self.engagement = Some(engagement);
+                    self.logs.extend(logs);
+                    match result {
+                        Ok(validation) => {
+                            self.status = validation.message;
                         }
                         Err(error) => self.fail(error),
                     }
@@ -791,7 +901,7 @@ impl App {
                                     .map(|value| format!(" at {value:.2} k/s"))
                                     .unwrap_or_default();
                                 self.status = format!(
-                                    "Passphrase recovered after {} guesses{}; value is shown once.",
+                                    "Passphrase recovered after {} guesses{}.",
                                     audit_result
                                         .guesses
                                         .map(|value| value.to_string())
@@ -800,7 +910,7 @@ impl App {
                                 );
                                 self.secret = audit_result.secret.take();
                             } else {
-                                self.status = audit_result.message;
+                                self.status = audit_result.message.clone();
                             }
                             self.tab = Tab::Report;
                         }
@@ -891,6 +1001,44 @@ impl App {
         }
     }
 
+    pub fn task_live_detail(&self) -> String {
+        let mut detail = if self.task_detail.is_empty() {
+            self.status.clone()
+        } else {
+            self.task_detail.clone()
+        };
+        if !self.task_running {
+            return detail;
+        }
+        let label = self.task_label.to_ascii_lowercase();
+        let Some(engagement) = self.engagement.as_ref() else {
+            return detail;
+        };
+        if label.contains("capture") || label.contains("handshake") {
+            if let Some((path, bytes)) = latest_workspace_file(&engagement.workspace, ".cap") {
+                detail.push_str(&format!(
+                    "  |  capture {} ({} bytes)",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("capture"),
+                    bytes
+                ));
+            }
+            if let Some((_, csv_bytes)) = latest_workspace_file(&engagement.workspace, ".csv") {
+                if let Some(frames) = csv_frame_hint(&engagement.workspace) {
+                    detail.push_str(&format!("  |  csv {} bytes  |  {}", csv_bytes, frames));
+                } else {
+                    detail.push_str(&format!("  |  csv {} bytes", csv_bytes));
+                }
+            }
+        } else if (label.contains("scan") || label.contains("discover"))
+            && let Some((_, bytes)) = latest_workspace_file(&engagement.workspace, ".csv")
+        {
+            detail.push_str(&format!("  |  scan csv {} bytes", bytes));
+        }
+        detail
+    }
+
     fn clear_task(&mut self) {
         self.task_running = false;
         self.task_label.clear();
@@ -927,6 +1075,41 @@ fn expand_tilde(value: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+fn latest_workspace_file(workspace: &std::path::Path, suffix: &str) -> Option<(PathBuf, u64)> {
+    let mut files = std::fs::read_dir(workspace)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(suffix))
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    let path = files.pop()?;
+    let bytes = std::fs::metadata(&path).ok()?.len();
+    Some((path, bytes))
+}
+
+fn csv_frame_hint(workspace: &std::path::Path) -> Option<String> {
+    let (path, _) = latest_workspace_file(workspace, ".csv")?;
+    let text = std::fs::read_to_string(path).ok()?;
+    // Best-effort: count station rows after "Station MAC" header.
+    if let Some((_, stations)) = text.split_once("Station MAC") {
+        let rows = stations
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                !l.is_empty() && !l.starts_with("Station MAC") && l.contains(',')
+            })
+            .count();
+        if rows > 0 {
+            return Some(format!("{rows} station rows seen"));
+        }
+    }
+    None
+}
+
 pub fn cleanup_on_exit(app: &mut App) -> Result<()> {
     if !app.monitor_active {
         return Ok(());
@@ -938,4 +1121,56 @@ pub fn cleanup_on_exit(app: &mut App) -> Result<()> {
     restore_interface(engagement, &app.store)?;
     app.monitor_active = false;
     Ok(())
+}
+
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (cmd, args) in candidates {
+        let Ok(mut child) = Command::new(cmd)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().is_ok_and(|s| s.success()) {
+            return;
+        }
+    }
+}
+
+impl App {
+    fn select_latest_capture(&mut self) {
+        let Some(engagement) = self.engagement.as_ref() else {
+            self.fail("Create an engagement first.");
+            return;
+        };
+        let workspace = engagement.workspace.clone();
+        let mut captures = std::fs::read_dir(&workspace)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "cap"))
+            .collect::<Vec<_>>();
+        captures.sort();
+        if let Some(path) = captures.last() {
+            self.capture_path = path.display().to_string();
+            self.status = format!("Selected capture: {}", path.display());
+        } else {
+            self.fail("No .cap captures found in the engagement workspace.");
+        }
+    }
 }

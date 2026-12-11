@@ -69,25 +69,28 @@ Supported package-manager families are Debian/Ubuntu/Kali (`apt`), Fedora/RHEL
 - Runs `aircrack-ng` offline against a plain or gzip-compressed dictionary.
 - Offers five managed dictionaries with resumable downloads, pinned versions,
   and SHA-256 verification.
-- Shows a recovered passphrase once, redacts it from activity logs, and zeroizes
-  the in-memory result when dismissed.
+- Shows the recovered passphrase to the authorized operator (with clipboard copy),
+  records it in engagement evidence/report for remediation, and zeroizes the
+  in-memory result when dismissed.
 - Restores the adapter to managed mode and returns it to NetworkManager.
-- Produces a private Markdown report with credentials redacted.
+- Produces a private Markdown/PDF assessment report with scope, evidence hashes,
+  validation outcome, recovered credential (when found), and remediation guidance.
 
 ## Safety properties
 
 WiFiStriker has several guardrails by design:
 
-1. Every engagement requires an authorization reference, scope description,
-   explicit sole-responsibility acknowledgment, and the exact phrase
-   `AUTHORIZED`.
+1. Every engagement requires operator/contact details, authorization reference,
+   scope/owner, test window, in-scope targets, rules of engagement, explicit
+   sole-responsibility acknowledgment, and the exact phrase `AUTHORIZED`.
 2. Targets must come from the current passive discovery table.
 3. An interface carrying an active connection or the default route cannot be
    selected for monitor mode.
 4. Capture commands are bounded by `timeout` and never include deauthentication.
 5. Commands are executed as argument vectors, never through a shell.
 6. Engagement directories use mode `0700`; state and reports use `0600`.
-7. Recovered credentials are excluded from JSON state, logs, and reports.
+7. Capture evidence is recorded with size/SHA-256 and handshake validation can be
+   checked before the offline audit.
 8. A compressed dictionary is expanded to a private temporary file and removed
    immediately after the audit.
 9. Managed dictionaries are stored privately and accepted only after their
@@ -184,7 +187,7 @@ engagements/<timestamp-id-scope>/
 ├── scan-...-01.csv        # passive discovery output
 ├── capture-...-01.cap     # packet capture; treat as sensitive
 ├── capture-...-01.csv
-└── assessment-report.md   # redacted assessment report
+└── assessment-report.md   # assessment evidence report
 ```
 
 Packet captures can contain identifiers and network traffic. Retain, transfer,
@@ -206,8 +209,8 @@ The main modules are deliberately small and auditable:
 - `ui.rs` — Ratatui rendering only
 - `workflow.rs` — bounded system operations
 - `command.rs` — shell-free process execution
-- `parser.rs` — `iw`, airodump, and Aircrack parsing/redaction
-- `store.rs` / `report.rs` — private state and redacted evidence
+- `parser.rs` — `iw`, airodump, and Aircrack parsing/sanitization
+- `store.rs` / `report.rs` — private state and assessment evidence
 
 ## Limitations
 

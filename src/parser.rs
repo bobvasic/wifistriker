@@ -26,10 +26,8 @@ pub fn strip_terminal_control(text: &str) -> String {
         .collect()
 }
 
-pub fn redact_aircrack_output(text: &str) -> String {
-    KEY_RE
-        .replace_all(&strip_terminal_control(text), "KEY FOUND! [REDACTED]")
-        .into_owned()
+pub fn sanitize_aircrack_output(text: &str) -> String {
+    strip_terminal_control(text)
 }
 
 pub fn parse_default_routes(text: &str) -> HashSet<String> {
@@ -230,14 +228,20 @@ mod tests {
     }
 
     #[test]
-    fn redacts_and_parses_recovered_key() {
+    fn parses_recovered_key_and_sanitizes_output() {
         let output =
             "415,145 keys tested (5,423.01 k/s)\nKEY FOUND! [ synthetic-fixture ]\n1 m 18 s";
         let parsed = parse_aircrack_output(output);
         assert!(parsed.recovered);
+        assert_eq!(
+            parsed.secret.as_ref().map(|s| s.0.as_str()),
+            Some("synthetic-fixture")
+        );
         assert_eq!(parsed.guesses, Some(415_145));
         assert_eq!(parsed.elapsed_seconds, Some(78));
-        assert!(!redact_aircrack_output(output).contains("synthetic-fixture"));
+        let sanitized = sanitize_aircrack_output(output);
+        assert!(sanitized.contains("synthetic-fixture"));
+        assert!(!sanitized.contains("\x1b"));
     }
 
     #[test]

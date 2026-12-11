@@ -26,9 +26,11 @@ recovered credential as sensitive.
 
 - Engagement directories are created with mode `0700`.
 - State and reports are created with mode `0600`.
-- Recovered credentials are held only in a zeroizing Rust value, displayed once,
-  and never serialized.
-- Aircrack output is redacted before it reaches the activity log.
+- Recovered passphrases are shown to the authorized operator and recorded in
+  private engagement evidence/report for remediation.
+- Passphrase values are still zeroized from in-memory display state when dismissed.
+- Aircrack output is sanitized for terminal control characters before it reaches
+  the activity log.
 - Compressed dictionaries are expanded into a temporary `0600` file and removed
   after use.
 - Managed dictionaries are downloaded from pinned URLs, verified with pinned

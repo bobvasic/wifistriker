@@ -1,16 +1,18 @@
 use crate::command::{binary, format_command, run_owned, run_privileged};
-use crate::model::{AccessPoint, AuditResult, Engagement, WirelessInterface};
+use crate::model::{AccessPoint, AuditResult, CaptureValidation, Engagement, WirelessInterface};
 use crate::parser::{
     parse_active_wifi_connections, parse_aircrack_output, parse_airodump_csv, parse_default_routes,
-    parse_iw_dev, redact_aircrack_output, validate_bssid,
+    parse_iw_dev, sanitize_aircrack_output, validate_bssid,
 };
 use crate::store::EngagementStore;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -309,7 +311,7 @@ pub fn capture_handshake(
         duration.to_string(),
         binary("airodump-ng")?.display().to_string(),
         "--bssid".into(),
-        bssid,
+        bssid.clone(),
         "--channel".into(),
         channel.to_string(),
         "--write-interval".into(),
@@ -326,14 +328,138 @@ pub fn capture_handshake(
     if captures.is_empty() {
         bail!("capture completed without a .cap file");
     }
+    let latest = captures
+        .last()
+        .context("capture list was unexpectedly empty")?;
+    let metadata = fs::metadata(latest)?;
+    let size = metadata.len();
+    let hash = sha256_file(latest)?;
+
     engagement.capture_prefix = Some(prefix);
+    engagement.capture_sha256 = Some(hash.clone());
+    engagement.capture_bytes = Some(size);
+    engagement.capture_validation_message =
+        Some("Capture saved; handshake validation pending.".to_owned());
+    engagement.capture_handshake_validated = None;
     engagement.add_event(
         "passive_capture",
-        format!("{duration}s; {} capture file(s)", captures.len()),
+        format!(
+            "{duration}s; {} capture file(s); latest {} ({} bytes, sha256 {})",
+            captures.len(),
+            latest.display(),
+            size,
+            short_hash(&hash)
+        ),
     );
     store.save(engagement)?;
+    logs.push(format!(
+        "Saved capture {} ({} bytes, sha256 {}).",
+        latest.display(),
+        size,
+        short_hash(&hash)
+    ));
     Ok(WorkflowOutput {
         value: captures,
+        logs,
+    })
+}
+
+pub fn validate_capture(
+    engagement: &mut Engagement,
+    store: &EngagementStore,
+    capture: &Path,
+) -> Result<WorkflowOutput<CaptureValidation>> {
+    let bssid = validate_bssid(
+        engagement
+            .target_bssid
+            .as_deref()
+            .context("select a target first")?,
+    )?;
+    if !capture.is_file() {
+        bail!("capture does not exist: {}", capture.display());
+    }
+    let metadata = fs::metadata(capture)?;
+    let hash = sha256_file(capture)?;
+
+    // Use an empty dictionary so aircrack exits quickly while still reporting handshake presence.
+    let empty_wordlist = engagement.workspace.join(".handshake-check.txt");
+    fs::write(&empty_wordlist, b"wifistriker-handshake-check\n")?;
+    let _cleanup = RemoveOnDrop(Some(empty_wordlist.clone()));
+
+    let timeout = binary("timeout")?;
+    let aircrack = binary("aircrack-ng")?;
+    let args = vec![
+        "--signal=KILL".into(),
+        "15s".into(),
+        aircrack.display().to_string(),
+        "-a".into(),
+        "2".into(),
+        "-w".into(),
+        empty_wordlist.display().to_string(),
+        "-b".into(),
+        bssid,
+        capture.display().to_string(),
+    ];
+    let command_display = format_command(timeout.as_os_str(), args.iter().map(OsStr::new));
+    let output = run_owned(timeout, args, &[0, 1, 124, 137])?;
+    let clean = sanitize_aircrack_output(&output.combined());
+    let lower = clean.to_ascii_lowercase();
+    let no_handshake = lower.contains("no valid wpa handshakes found")
+        || lower.contains("0 handshake")
+        || lower.contains("0 potential targets")
+        || lower.contains("no networks found");
+    let handshake_detected = !no_handshake
+        && (lower.contains("1 handshake")
+            || lower.contains("handshake)")
+            || (lower.contains("handshake") && lower.contains("wpa")));
+    let inconclusive = !handshake_detected && !no_handshake;
+    let message = if handshake_detected {
+        "Valid WPA handshake/EAPOL exchange detected in capture.".to_owned()
+    } else if no_handshake {
+        "No valid WPA handshake was found in the selected capture.".to_owned()
+    } else {
+        "Handshake validation inconclusive; review the capture manually before auditing.".to_owned()
+    };
+    let validation = CaptureValidation {
+        checked_at: Some(Utc::now()),
+        handshake_detected,
+        message: message.clone(),
+        capture_path: Some(capture.to_owned()),
+        capture_bytes: Some(metadata.len()),
+        capture_sha256: Some(hash.clone()),
+    };
+    engagement.capture_sha256 = Some(hash.clone());
+    engagement.capture_bytes = Some(metadata.len());
+    engagement.capture_handshake_validated = if inconclusive {
+        None
+    } else {
+        Some(handshake_detected)
+    };
+    engagement.capture_validation_message = Some(message.clone());
+    engagement.add_event(
+        "capture_validated",
+        format!(
+            "{}; {} bytes; sha256 {}",
+            if handshake_detected {
+                "handshake detected"
+            } else {
+                "no handshake detected"
+            },
+            metadata.len(),
+            short_hash(&hash)
+        ),
+    );
+    store.save(engagement)?;
+    let mut logs = vec![format!("$ {command_display}")];
+    logs.push(message.clone());
+    logs.push(format!(
+        "Capture: {} ({} bytes, sha256 {})",
+        capture.display(),
+        metadata.len(),
+        short_hash(&hash)
+    ));
+    Ok(WorkflowOutput {
+        value: validation,
         logs,
     })
 }
@@ -374,6 +500,7 @@ pub fn audit(
         wordlist.to_owned()
     };
     let aircrack = binary("aircrack-ng")?;
+    let tool_version = aircrack_version(&aircrack).ok();
     let args = vec![
         "-w".into(),
         prepared.display().to_string(),
@@ -382,24 +509,51 @@ pub fn audit(
         capture.display().to_string(),
     ];
     let command_display = format_command(aircrack.as_os_str(), args.iter().map(OsStr::new));
-    let output = run_owned(aircrack, args, &[0, 1]);
-    let output = output?;
-    let result = parse_aircrack_output(&output.combined());
+    let output = run_owned(aircrack, args, &[0, 1])?;
+    let combined = output.combined();
+    let result = parse_aircrack_output(&combined);
+    let capture_hash = sha256_file(capture).ok();
+    let capture_bytes = fs::metadata(capture).ok().map(|m| m.len());
+
+    engagement.audit_capture_path = Some(capture.to_owned());
+    engagement.capture_sha256 = capture_hash;
+    engagement.capture_bytes = capture_bytes;
+    engagement.capture_handshake_validated = Some(
+        !combined
+            .to_ascii_lowercase()
+            .contains("no valid wpa handshakes found"),
+    );
+    engagement.capture_validation_message =
+        Some(if engagement.capture_handshake_validated == Some(false) {
+            "No valid WPA handshake was found in the selected capture.".to_owned()
+        } else {
+            "Capture used for offline audit.".to_owned()
+        });
+    engagement.audit_tool_version = tool_version.clone();
     engagement.audit_recovered = Some(result.recovered);
+    engagement.audit_recovered_secret = result.secret.as_ref().map(|s| s.0.clone());
     engagement.audit_guesses = result.guesses;
     engagement.audit_elapsed_seconds = result.elapsed_seconds;
+    engagement.audit_keys_per_second = result.keys_per_second;
+    engagement.audit_outcome = Some(result.message.clone());
     engagement.add_event(
         "offline_dictionary_audit",
-        if result.recovered {
-            "passphrase recovered; value not persisted".to_owned()
-        } else {
-            result.message.clone()
-        },
+        format!(
+            "{}{}",
+            result.message,
+            tool_version
+                .as_ref()
+                .map(|v| format!("; {v}"))
+                .unwrap_or_default()
+        ),
     );
     store.save(engagement)?;
     let mut logs = vec![format!("$ {command_display}")];
+    if let Some(version) = tool_version {
+        logs.push(format!("Tool: {version}"));
+    }
     logs.extend(
-        redact_aircrack_output(&output.combined())
+        sanitize_aircrack_output(&combined)
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(str::to_owned),
@@ -424,4 +578,37 @@ fn matching_files(directory: &Path, prefix: &OsStr, suffix: &str) -> Result<Vec<
         .collect::<Vec<_>>();
     paths.sort();
     Ok(paths)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let mut out = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn short_hash(hash: &str) -> &str {
+    hash.get(..12).unwrap_or(hash)
+}
+
+fn aircrack_version(aircrack: &Path) -> Result<String> {
+    let output = run_owned(aircrack.to_path_buf(), vec!["--help".into()], &[0])?;
+    let combined = sanitize_aircrack_output(&output.combined());
+    let line = combined
+        .lines()
+        .find(|line| line.to_ascii_lowercase().contains("aircrack"))
+        .unwrap_or("aircrack-ng")
+        .trim();
+    Ok(line.chars().take(120).collect())
 }

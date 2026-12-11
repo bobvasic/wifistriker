@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.5 — 2026-12-10
+
+- Strengthened engagement authorization with operator contact, test window, in-scope targets, and rules of engagement.
+- Enforced in-scope target selection and added capture validation (handshake/EAPOL check), capture hashes/sizes, and live capture/scan progress details.
+- Made recovered passphrases visible to the authorized operator and recorded them in engagement evidence and Markdown/PDF reports.
+- Expanded assessment reports with scope, evidence metadata, audit outcome/tool details, and remediation guidance.
+
 ## 0.2.4 — 2026-12-10
 
 - Rendered a premium ASCII `WIFISTRIKER` wordmark with crimson and white accents.

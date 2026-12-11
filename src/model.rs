@@ -26,7 +26,7 @@ pub struct AccessPoint {
     pub essid: String,
 }
 
-#[derive(Debug, Default, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Default, Clone, Zeroize, ZeroizeOnDrop)]
 pub struct RecoveredSecret(pub String);
 
 #[derive(Debug, Default)]
@@ -46,13 +46,31 @@ pub struct EngagementEvent {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CaptureValidation {
+    pub checked_at: Option<DateTime<Utc>>,
+    pub handshake_detected: bool,
+    pub message: String,
+    pub capture_path: Option<PathBuf>,
+    pub capture_bytes: Option<u64>,
+    pub capture_sha256: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Engagement {
     pub engagement_id: String,
     pub created_at: DateTime<Utc>,
     pub operator: String,
+    #[serde(default)]
+    pub operator_contact: String,
     pub authorization_reference: String,
     pub scope_note: String,
+    #[serde(default)]
+    pub authorized_window: String,
+    #[serde(default)]
+    pub in_scope_targets: String,
+    #[serde(default)]
+    pub rules_of_engagement: String,
     pub workspace: PathBuf,
     pub interface: Option<String>,
     pub original_mode: Option<String>,
@@ -62,12 +80,30 @@ pub struct Engagement {
     pub scan_prefix: Option<PathBuf>,
     pub capture_prefix: Option<PathBuf>,
     #[serde(default)]
+    pub capture_sha256: Option<String>,
+    #[serde(default)]
+    pub capture_bytes: Option<u64>,
+    #[serde(default)]
+    pub capture_handshake_validated: Option<bool>,
+    #[serde(default)]
+    pub capture_validation_message: Option<String>,
+    #[serde(default)]
+    pub audit_capture_path: Option<PathBuf>,
+    #[serde(default)]
     pub audit_wordlist: Option<String>,
     #[serde(default)]
     pub audit_wordlist_sha256: Option<String>,
+    #[serde(default)]
+    pub audit_tool_version: Option<String>,
     pub audit_recovered: Option<bool>,
+    #[serde(default)]
+    pub audit_recovered_secret: Option<String>,
     pub audit_guesses: Option<u64>,
     pub audit_elapsed_seconds: Option<u64>,
+    #[serde(default)]
+    pub audit_keys_per_second: Option<f64>,
+    #[serde(default)]
+    pub audit_outcome: Option<String>,
     pub events: Vec<EngagementEvent>,
 }
 

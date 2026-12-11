@@ -100,7 +100,7 @@ fn render_brand(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 ),
             ]),
             Line::from(Span::styled(
-                "Passive capture  ·  offline audit  ·  redacted evidence",
+                "Passive capture  ·  offline audit  ·  operator evidence",
                 Style::default().fg(MUTED),
             )),
         ]
@@ -219,63 +219,131 @@ fn render_main(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let compact = area.height < 28;
+    let h = if compact { 1 } else { 3 };
+    let constraints = vec![
+        Constraint::Length(h), // 0 operator
+        Constraint::Length(h), // 1 contact
+        Constraint::Length(h), // 2 reference
+        Constraint::Length(h), // 3 scope
+        Constraint::Length(h), // 4 window
+        Constraint::Length(h), // 5 in-scope targets
+        Constraint::Length(h), // 6 rules
+        Constraint::Length(h), // 7 phrase
+        Constraint::Length(h), // 8 assertion
+        Constraint::Min(1),    // guardrail / hint
+    ];
+    if !compact {
+        // keep total sane; last Min absorbs
+    }
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(1),
-        ])
-        .split(area.inner(Margin::new(2, u16::from(area.height > 18))));
-    render_input(
-        frame,
-        rows[0],
-        "Operator",
-        &app.operator,
-        app.authorization_field == 0,
-    );
-    render_input(
-        frame,
-        rows[1],
-        "Authorization reference",
-        &app.authorization_reference,
-        app.authorization_field == 1,
-    );
-    render_input(
-        frame,
-        rows[2],
-        "Authorized wireless scope",
-        &app.scope_note,
-        app.authorization_field == 2,
-    );
-    render_input(
-        frame,
-        rows[3],
-        "Confirmation — type AUTHORIZED",
-        &app.authorization_phrase,
-        app.authorization_field == 3,
-    );
+        .constraints(constraints)
+        .split(area.inner(Margin::new(1, 0)));
+
+    let fields: [(&str, &str, usize); 8] = [
+        ("Operator name", &app.operator, 0),
+        ("Operator contact (email/phone)", &app.operator_contact, 1),
+        (
+            "Authorization reference (SOW/ticket)",
+            &app.authorization_reference,
+            2,
+        ),
+        ("Authorized scope / owner", &app.scope_note, 3),
+        (
+            "Authorized test window (UTC/local)",
+            &app.authorized_window,
+            4,
+        ),
+        ("In-scope targets (SSIDs/BSSIDs)", &app.in_scope_targets, 5),
+        (
+            "Rules of engagement (passive-only, stop conditions)",
+            &app.rules_of_engagement,
+            6,
+        ),
+        (
+            "Confirmation — type AUTHORIZED",
+            &app.authorization_phrase,
+            7,
+        ),
+    ];
+
+    if compact {
+        for (i, (label, value, idx)) in fields.iter().enumerate() {
+            let active = app.authorization_field == *idx;
+            let style = if active {
+                Style::default()
+                    .fg(GREEN)
+                    .bg(PANEL_2)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT)
+            };
+            let shown = if value.is_empty() { "…" } else { *value };
+            let line = Line::from(vec![
+                Span::styled(
+                    format!("{label}: "),
+                    Style::default().fg(if active { GREEN } else { MUTED }),
+                ),
+                Span::styled(
+                    shown.to_owned(),
+                    if value.is_empty() {
+                        Style::default().fg(MUTED)
+                    } else {
+                        Style::default().fg(TEXT)
+                    },
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(line).style(style), rows[i]);
+        }
+    } else {
+        for (i, (label, value, idx)) in fields.iter().enumerate() {
+            render_input(
+                frame,
+                rows[i],
+                label,
+                value,
+                app.authorization_field == *idx,
+            );
+        }
+    }
+
     let check = if app.authorization_confirmed {
         "[✓]"
     } else {
         "[ ]"
     };
-    frame.render_widget(
-        Paragraph::new(format!(
-            "{check} Written permission confirmed; I accept sole legal responsibility.   Space · Enter"
-        ))
-        .style(
-            Style::default()
-                .fg(if app.authorization_confirmed { GREEN } else { AMBER })
-                .bg(if app.authorization_field == 4 { PANEL_2 } else { PANEL }),
+    let assertion = if compact {
+        format!("{check} Authorized/scope confirmed; sole responsibility accepted. Space/Enter")
+    } else {
+        format!(
+            "{check} Written authorization confirmed; targets in scope; I accept sole legal responsibility.  Space · Enter"
         )
-        .block(bordered("AUTHORIZATION ASSERTION")),
-        rows[4],
-    );
-    render_guardrail(frame, rows[5]);
+    };
+    let assertion_style = Style::default()
+        .fg(if app.authorization_confirmed {
+            GREEN
+        } else {
+            AMBER
+        })
+        .bg(if app.authorization_field == 8 {
+            PANEL_2
+        } else {
+            PANEL
+        });
+    if compact {
+        frame.render_widget(Paragraph::new(assertion).style(assertion_style), rows[8]);
+    } else {
+        frame.render_widget(
+            Paragraph::new(assertion)
+                .style(assertion_style)
+                .block(bordered("AUTHORIZATION ASSERTION")),
+            rows[8],
+        );
+    }
+    if rows[9].height > 0 {
+        render_guardrail(frame, rows[9]);
+    }
 }
 
 fn render_input(frame: &mut Frame<'_>, area: Rect, title: &'static str, value: &str, active: bool) {
@@ -457,6 +525,37 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
             )
         })
         .unwrap_or_else(|| "No target selected".into());
+    let validation = app
+        .engagement
+        .as_ref()
+        .and_then(|e| e.capture_validation_message.as_deref())
+        .unwrap_or("Not validated");
+    let validation_state = match app
+        .engagement
+        .as_ref()
+        .and_then(|e| e.capture_handshake_validated)
+    {
+        Some(true) => ("HANDSHAKE DETECTED", GREEN),
+        Some(false) => ("NO HANDSHAKE DETECTED", AMBER),
+        None => ("NOT VALIDATED", MUTED),
+    };
+    let capture_meta = app
+        .engagement
+        .as_ref()
+        .map(|e| {
+            let size = e
+                .capture_bytes
+                .map(|b| format!("{b} bytes"))
+                .unwrap_or_else(|| "size unknown".into());
+            let hash = e
+                .capture_sha256
+                .as_deref()
+                .map(|h| h.get(..12).unwrap_or(h))
+                .unwrap_or("no hash");
+            format!("{size} · sha256 {hash}")
+        })
+        .unwrap_or_else(|| "No capture metadata".into());
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(10), Constraint::Length(2)])
@@ -469,10 +568,10 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
         )),
         Line::from(""),
         Line::from(format!("Capture window: {} seconds", app.capture_duration)),
-        Line::from("+/- adjusts by 60 seconds · C or Enter starts"),
+        Line::from("+/- adjusts by 60 seconds · C/Enter starts · V validates capture"),
         Line::from(""),
         Line::from(Span::styled(
-            "Receiver-only: waits for a natural WPA handshake. No deauthentication frames are sent.",
+            "Receiver-only: waits for a natural WPA handshake/EAPOL. No deauthentication, no injection.",
             Style::default().fg(AMBER),
         )),
         Line::from(""),
@@ -484,11 +583,22 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 &app.capture_path
             }
         )),
+        Line::from(Span::styled(capture_meta, Style::default().fg(MUTED))),
+        Line::from(vec![
+            Span::styled("Validation: ", Style::default().fg(MUTED)),
+            Span::styled(
+                validation_state.0,
+                Style::default()
+                    .fg(validation_state.1)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" — {validation}"), Style::default().fg(TEXT)),
+        ]),
     ];
     if app.task_running {
         let body = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(9), Constraint::Min(8)])
+            .constraints([Constraint::Length(11), Constraint::Min(8)])
             .split(chunks[0]);
         frame.render_widget(
             Paragraph::new(content)
@@ -513,26 +623,70 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
         render_manual_audit(frame, area, app);
         return;
     }
+    let validation = app
+        .engagement
+        .as_ref()
+        .and_then(|e| e.capture_validation_message.as_deref())
+        .unwrap_or("Not validated");
+    let validation_state = match app
+        .engagement
+        .as_ref()
+        .and_then(|e| e.capture_handshake_validated)
+    {
+        Some(true) => ("HANDSHAKE DETECTED", GREEN),
+        Some(false) => ("NO HANDSHAKE DETECTED", AMBER),
+        None => ("NOT VALIDATED", MUTED),
+    };
+    let capture_meta = app
+        .engagement
+        .as_ref()
+        .map(|e| {
+            let size = e
+                .capture_bytes
+                .map(|b| format!("{b} bytes"))
+                .unwrap_or_else(|| "size unknown".into());
+            let hash = e
+                .capture_sha256
+                .as_deref()
+                .map(|h| h.get(..12).unwrap_or(h))
+                .unwrap_or("no hash");
+            format!("{size} · sha256 {hash}")
+        })
+        .unwrap_or_else(|| "No capture metadata".into());
+
     if app.task_running {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(4),
                 Constraint::Min(8),
                 Constraint::Length(2),
             ])
             .split(area.inner(Margin::new(1, 0)));
-        frame.render_widget(
-            Paragraph::new(format!(
+        let cap_lines = vec![
+            Line::from(format!(
                 "Capture: {}",
                 if app.capture_path.is_empty() {
                     "No capture selected"
                 } else {
                     &app.capture_path
                 }
-            ))
-            .wrap(Wrap { trim: false })
-            .block(bordered("CAPTURE")),
+            )),
+            Line::from(vec![
+                Span::styled("Validation: ", Style::default().fg(MUTED)),
+                Span::styled(
+                    validation_state.0,
+                    Style::default()
+                        .fg(validation_state.1)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" — {validation}"), Style::default().fg(TEXT)),
+            ]),
+        ];
+        frame.render_widget(
+            Paragraph::new(cap_lines)
+                .wrap(Wrap { trim: false })
+                .block(bordered("CAPTURE")),
             chunks[0],
         );
         render_task_panel(frame, chunks[1], app, "AUDIT — IN PROGRESS");
@@ -542,22 +696,35 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Length(8),
-            Constraint::Min(3),
+            Constraint::Min(4),
         ])
         .split(area.inner(Margin::new(1, 0)));
-    frame.render_widget(
-        Paragraph::new(format!(
+    let cap_lines = vec![
+        Line::from(format!(
             "Capture: {}",
             if app.capture_path.is_empty() {
                 "No capture selected"
             } else {
                 &app.capture_path
             }
-        ))
-        .wrap(Wrap { trim: false })
-        .block(bordered("CAPTURE")),
+        )),
+        Line::from(vec![
+            Span::styled(capture_meta, Style::default().fg(MUTED)),
+            Span::styled("  ·  ", Style::default().fg(LINE)),
+            Span::styled(
+                validation_state.0,
+                Style::default()
+                    .fg(validation_state.1)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(cap_lines)
+            .wrap(Wrap { trim: false })
+            .block(bordered("CAPTURE")),
         chunks[0],
     );
     let rows = TOP_WORDLISTS.iter().map(|spec| {
@@ -607,8 +774,12 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Paragraph::new(vec![
             Line::from(selected.description),
             Line::from(Span::styled(
-                "↑/↓ select · D download and verify · Enter prepare and audit · M manual path",
+                "↑/↓ select · D download/verify · Enter audit · V validate capture · L latest capture · M manual path",
                 Style::default().fg(GREEN),
+            )),
+            Line::from(Span::styled(
+                "Recovered passphrase is shown to the operator and included in the engagement evidence/report.",
+                Style::default().fg(AMBER),
             )),
         ])
         .style(Style::default().fg(MUTED))
@@ -646,7 +817,7 @@ fn render_manual_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
     frame.render_widget(
         Paragraph::new(
-            "Supports plain .txt and compressed .gz lists. Compressed candidates are expanded into a private 0600 file and deleted immediately after the audit. Recovered credentials are shown once and never persisted.",
+            "Supports plain .txt and compressed .gz lists. Compressed candidates are expanded into a private 0600 file and deleted immediately after the audit. Recovered credentials are shown to the operator and recorded in the engagement evidence/report for authorized remediation.",
         )
         .style(Style::default().fg(MUTED))
         .wrap(Wrap { trim: true })
@@ -673,7 +844,7 @@ fn render_report(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ListItem::new(format!(
             "Audit       {}",
             match engagement.and_then(|item| item.audit_recovered) {
-                Some(true) => "Recovered · credential redacted",
+                Some(true) => "Recovered · credential recorded for operator",
                 Some(false) => "Not recovered with supplied dictionary",
                 None => "Not run",
             }
@@ -684,14 +855,16 @@ fn render_report(frame: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             "PDF export becomes available after the audit."
         }),
-        ListItem::new("Enter or G generates a private Markdown report."),
+        ListItem::new(
+            "Enter or G generates a Markdown evidence report (includes recovered credential when present).",
+        ),
         ListItem::new("X restores the adapter to managed mode now."),
         ListItem::new("Q exits and automatically restores an active monitor adapter."),
     ];
     frame.render_widget(
         List::new(items)
             .style(Style::default().fg(TEXT))
-            .block(bordered("REDACTED EVIDENCE PACKAGE")),
+            .block(bordered("ASSESSMENT EVIDENCE PACKAGE")),
         area,
     );
 }
@@ -1039,11 +1212,7 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'stat
         chunks[1],
     );
 
-    let detail = if app.task_detail.is_empty() {
-        app.status.as_str()
-    } else {
-        app.task_detail.as_str()
-    };
+    let detail = app.task_live_detail();
     frame.render_widget(
         Paragraph::new(detail)
             .style(Style::default().fg(TEXT))
@@ -1109,7 +1278,7 @@ fn render_log(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
-            .block(bordered("LIVE ACTIVITY · sensitive values are redacted")),
+            .block(bordered("LIVE ACTIVITY · handle output as sensitive")),
         area,
     );
 }
@@ -1119,17 +1288,14 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Tab::Authorize => "Tab fields  Space confirm  Enter continue",
         Tab::Adapter => "R refresh  ↑↓ select  Enter confirm",
         Tab::Discover => "S scan  +/- duration  ↑↓ select  Enter target",
-        Tab::Capture => "C/Enter capture  +/- duration",
-        Tab::Audit => "Type path  Backspace edit  Enter audit",
+        Tab::Capture => "C/Enter capture  V validate  +/- duration",
+        Tab::Audit => "V validate  L latest  ↑↓ select  D download  Enter audit  M manual",
         Tab::Report => "P PDF  G Markdown  X restore",
     };
     let content = if area.width < 100 {
-        format!("  {help}  │  1–6 steps  ←/→ tabs  Q quit")
+        format!("  {help}  │  1–6  Q quit")
     } else {
-        format!(
-            "  {help}    │    1–6 steps  ←/→ tabs  Q quit safely    │    {}",
-            app.status
-        )
+        format!("  {help}    │    1–6 steps  ←/→ tabs  Q quit safely")
     };
     frame.render_widget(
         Paragraph::new(content).style(Style::default().fg(MUTED).bg(PANEL_2)),
@@ -1152,10 +1318,10 @@ fn render_secret(frame: &mut Frame<'_>, area: Rect, secret: &str) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Shown once · never written to logs, state, or reports",
+            "Visible to authorized operator · recorded in engagement evidence for remediation",
             Style::default().fg(MUTED),
         )),
-        Line::from("Press Enter or Esc to clear it from memory"),
+        Line::from("Y copies to clipboard · Enter/Esc clears it from memory"),
     ];
     frame.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center).block(
