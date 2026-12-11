@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.6 — 2026-12-10
+
+- Simplified the Authorize step to three essentials (operator, authorization reference, in-scope targets) plus a single confirmation.
+- Kept passive-only rules and scope guardrails enforced while reducing first-step form friction.
+
 ## 0.2.5 — 2026-12-10
 
 - Strengthened engagement authorization with operator contact, test window, in-scope targets, and rules of engagement.

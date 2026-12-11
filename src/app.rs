@@ -101,13 +101,8 @@ pub struct App {
     pub status: String,
     pub logs: Vec<String>,
     pub operator: String,
-    pub operator_contact: String,
     pub authorization_reference: String,
-    pub scope_note: String,
-    pub authorized_window: String,
     pub in_scope_targets: String,
-    pub rules_of_engagement: String,
-    pub authorization_phrase: String,
     pub authorization_confirmed: bool,
     pub authorization_field: usize,
     pub engagement: Option<Engagement>,
@@ -153,16 +148,12 @@ impl App {
             task_detail: String::new(),
             task_started_at: None,
             task_total_secs: None,
-            status: "Create an authorized engagement to begin.".to_owned(),
+            status: "Fill 3 fields, confirm authorization, then press Enter to continue."
+                .to_owned(),
             logs,
             operator: String::new(),
-            operator_contact: String::new(),
             authorization_reference: String::new(),
-            scope_note: String::new(),
-            authorized_window: String::new(),
             in_scope_targets: String::new(),
-            rules_of_engagement: String::new(),
-            authorization_phrase: String::new(),
             authorization_confirmed: false,
             authorization_field: 0,
             engagement: None,
@@ -243,26 +234,26 @@ impl App {
     fn handle_authorize(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Tab | KeyCode::Down => {
-                self.authorization_field = (self.authorization_field + 1) % 9
+                self.authorization_field = (self.authorization_field + 1) % 4
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.authorization_field = (self.authorization_field + 8) % 9
+                self.authorization_field = (self.authorization_field + 3) % 4
             }
-            KeyCode::Char(' ') if self.authorization_field == 8 => {
-                self.authorization_confirmed = !self.authorization_confirmed
+            KeyCode::Char(' ') if self.authorization_field == 3 => {
+                self.authorization_confirmed = !self.authorization_confirmed;
             }
-            KeyCode::Backspace if self.authorization_field < 8 => {
+            KeyCode::Enter if self.authorization_field == 3 => {
+                self.authorization_confirmed = true;
+                self.create_engagement();
+            }
+            KeyCode::Backspace if self.authorization_field < 3 => {
                 self.current_authorization_input().pop();
             }
-            KeyCode::Char(character) if self.authorization_field < 8 => {
+            KeyCode::Char(character) if self.authorization_field < 3 => {
                 self.current_authorization_input().push(character)
             }
-            KeyCode::Enter => {
-                if self.authorization_field == 8 {
-                    self.create_engagement();
-                } else {
-                    self.authorization_field += 1;
-                }
+            KeyCode::Enter if self.authorization_field < 3 => {
+                self.authorization_field += 1;
             }
             _ => {}
         }
@@ -271,33 +262,20 @@ impl App {
     fn current_authorization_input(&mut self) -> &mut String {
         match self.authorization_field {
             0 => &mut self.operator,
-            1 => &mut self.operator_contact,
-            2 => &mut self.authorization_reference,
-            3 => &mut self.scope_note,
-            4 => &mut self.authorized_window,
-            5 => &mut self.in_scope_targets,
-            6 => &mut self.rules_of_engagement,
-            _ => &mut self.authorization_phrase,
+            1 => &mut self.authorization_reference,
+            _ => &mut self.in_scope_targets,
         }
     }
 
     fn create_engagement(&mut self) {
         if !self.authorization_confirmed {
-            self.fail("Confirm that you have written authorization.");
-            return;
-        }
-        if self.authorization_phrase.trim() != "AUTHORIZED" {
-            self.fail("Type AUTHORIZED exactly in the confirmation field.");
+            self.fail("Confirm written authorization and sole responsibility before continuing.");
             return;
         }
         match self.store.create(
             &self.operator,
-            &self.operator_contact,
             &self.authorization_reference,
-            &self.scope_note,
-            &self.authorized_window,
             &self.in_scope_targets,
-            &self.rules_of_engagement,
         ) {
             Ok(engagement) => {
                 self.logs

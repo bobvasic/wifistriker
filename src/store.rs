@@ -23,37 +23,20 @@ impl EngagementStore {
         Ok(Self { data_dir })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         operator: &str,
-        operator_contact: &str,
         authorization_reference: &str,
-        scope_note: &str,
-        authorized_window: &str,
         in_scope_targets: &str,
-        rules_of_engagement: &str,
     ) -> Result<Engagement> {
         if operator.trim().is_empty() {
             bail!("operator name is required");
         }
-        if operator_contact.trim().len() < 3 {
-            bail!("operator contact is required");
-        }
         if authorization_reference.trim().len() < 3 {
-            bail!("an authorization reference is required");
+            bail!("authorization reference is required (SOW/ticket)");
         }
-        if scope_note.trim().len() < 8 {
-            bail!("describe the authorized wireless scope");
-        }
-        if authorized_window.trim().len() < 3 {
-            bail!("authorized test window is required");
-        }
-        if in_scope_targets.trim().len() < 3 {
-            bail!("list in-scope SSIDs/BSSIDs or target identifiers");
-        }
-        if rules_of_engagement.trim().len() < 8 {
-            bail!("rules of engagement are required");
+        if in_scope_targets.trim().len() < 2 {
+            bail!("list at least one in-scope SSID or BSSID");
         }
         let now = Utc::now();
         let engagement_id = format!(
@@ -61,10 +44,11 @@ impl EngagementStore {
             now.format("%Y%m%dT%H%M%SZ"),
             &Uuid::new_v4().simple().to_string()[..8]
         );
+        let scope_note = format!("Authorized targets: {}", in_scope_targets.trim());
         let workspace = self.data_dir.join("engagements").join(format!(
             "{}-{}",
             engagement_id,
-            slug(scope_note)
+            slug(&scope_note)
         ));
         fs::create_dir_all(&workspace)
             .with_context(|| format!("could not create {}", workspace.display()))?;
@@ -73,12 +57,14 @@ impl EngagementStore {
             engagement_id,
             created_at: now,
             operator: operator.trim().to_owned(),
-            operator_contact: operator_contact.trim().to_owned(),
+            operator_contact: String::new(),
             authorization_reference: authorization_reference.trim().to_owned(),
-            scope_note: scope_note.trim().to_owned(),
-            authorized_window: authorized_window.trim().to_owned(),
+            scope_note,
+            authorized_window: String::new(),
             in_scope_targets: in_scope_targets.trim().to_owned(),
-            rules_of_engagement: rules_of_engagement.trim().to_owned(),
+            rules_of_engagement:
+                "Passive receiver-only assessment; no deauth/injection; authorized targets only; stop on request."
+                    .to_owned(),
             workspace,
             interface: None,
             original_mode: None,
@@ -105,7 +91,7 @@ impl EngagementStore {
         };
         engagement.add_event(
             "engagement_created",
-            "Written authorization confirmed; scope/rules recorded; operator accepted sole responsibility",
+            "Written authorization confirmed; in-scope targets recorded; operator accepted sole responsibility",
         );
         self.save(&engagement)?;
         Ok(engagement)
@@ -178,15 +164,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let store = EngagementStore::new(Some(temporary.path().to_owned())).unwrap();
         let engagement = store
-            .create(
-                "Operator",
-                "operator@example.test",
-                "SOW-42",
-                "Office AP BSSID scope",
-                "2026-12-10 09:00-11:00 UTC",
-                "AA:BB:CC:DD:EE:FF OfficeWiFi",
-                "Passive assessment only; stop on request; retain evidence privately",
-            )
+            .create("Operator", "SOW-42", "AA:BB:CC:DD:EE:FF OfficeWiFi")
             .unwrap();
         assert!(engagement.workspace.join("engagement.json").is_file());
         let mode = fs::metadata(engagement.workspace.join("engagement.json"))
@@ -195,6 +173,7 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-        assert_eq!(engagement.operator_contact, "operator@example.test");
+        assert_eq!(engagement.authorization_reference, "SOW-42");
+        assert_eq!(engagement.in_scope_targets, "AA:BB:CC:DD:EE:FF OfficeWiFi");
     }
 }

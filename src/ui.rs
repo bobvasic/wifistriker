@@ -100,7 +100,7 @@ fn render_brand(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 ),
             ]),
             Line::from(Span::styled(
-                "Passive capture  ·  offline audit  ·  operator evidence",
+                "Authorized passive assessment  ·  capture  ·  audit  ·  report",
                 Style::default().fg(MUTED),
             )),
         ]
@@ -219,157 +219,106 @@ fn render_main(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let compact = area.height < 28;
-    let h = if compact { 1 } else { 3 };
-    let constraints = vec![
-        Constraint::Length(h), // 0 operator
-        Constraint::Length(h), // 1 contact
-        Constraint::Length(h), // 2 reference
-        Constraint::Length(h), // 3 scope
-        Constraint::Length(h), // 4 window
-        Constraint::Length(h), // 5 in-scope targets
-        Constraint::Length(h), // 6 rules
-        Constraint::Length(h), // 7 phrase
-        Constraint::Length(h), // 8 assertion
-        Constraint::Min(1),    // guardrail / hint
-    ];
-    if !compact {
-        // keep total sane; last Min absorbs
-    }
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area.inner(Margin::new(1, 0)));
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(3),
+        ])
+        .split(area.inner(Margin::new(2, 1)));
 
-    let fields: [(&str, &str, usize); 8] = [
-        ("Operator name", &app.operator, 0),
-        ("Operator contact (email/phone)", &app.operator_contact, 1),
-        (
-            "Authorization reference (SOW/ticket)",
-            &app.authorization_reference,
-            2,
-        ),
-        ("Authorized scope / owner", &app.scope_note, 3),
-        (
-            "Authorized test window (UTC/local)",
-            &app.authorized_window,
-            4,
-        ),
-        ("In-scope targets (SSIDs/BSSIDs)", &app.in_scope_targets, 5),
-        (
-            "Rules of engagement (passive-only, stop conditions)",
-            &app.rules_of_engagement,
-            6,
-        ),
-        (
-            "Confirmation — type AUTHORIZED",
-            &app.authorization_phrase,
-            7,
-        ),
-    ];
+    frame.render_widget(
+        Paragraph::new("Authorized assessment only. 3 fields, one confirmation, then Continue.")
+            .style(Style::default().fg(MUTED)),
+        rows[0],
+    );
 
-    if compact {
-        for (i, (label, value, idx)) in fields.iter().enumerate() {
-            let active = app.authorization_field == *idx;
-            let style = if active {
-                Style::default()
-                    .fg(GREEN)
-                    .bg(PANEL_2)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(TEXT)
-            };
-            let shown = if value.is_empty() { "…" } else { *value };
-            let line = Line::from(vec![
-                Span::styled(
-                    format!("{label}: "),
-                    Style::default().fg(if active { GREEN } else { MUTED }),
-                ),
-                Span::styled(
-                    shown.to_owned(),
-                    if value.is_empty() {
-                        Style::default().fg(MUTED)
-                    } else {
-                        Style::default().fg(TEXT)
-                    },
-                ),
-            ]);
-            frame.render_widget(Paragraph::new(line).style(style), rows[i]);
-        }
-    } else {
-        for (i, (label, value, idx)) in fields.iter().enumerate() {
-            render_input(
-                frame,
-                rows[i],
-                label,
-                value,
-                app.authorization_field == *idx,
-            );
-        }
-    }
+    render_input(
+        frame,
+        rows[1],
+        "Operator",
+        &app.operator,
+        app.authorization_field == 0,
+        "Your name or handle",
+    );
+    render_input(
+        frame,
+        rows[2],
+        "Authorization reference",
+        &app.authorization_reference,
+        app.authorization_field == 1,
+        "SOW / ticket / written approval ID",
+    );
+    render_input(
+        frame,
+        rows[3],
+        "In-scope targets",
+        &app.in_scope_targets,
+        app.authorization_field == 2,
+        "SSID or BSSID, comma-separated",
+    );
 
     let check = if app.authorization_confirmed {
         "[✓]"
     } else {
         "[ ]"
     };
-    let assertion = if compact {
-        format!("{check} Authorized/scope confirmed; sole responsibility accepted. Space/Enter")
-    } else {
-        format!(
-            "{check} Written authorization confirmed; targets in scope; I accept sole legal responsibility.  Space · Enter"
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{check} I have written authorization for these targets and accept sole responsibility."
+        ))
+        .style(
+            Style::default()
+                .fg(if app.authorization_confirmed {
+                    GREEN
+                } else {
+                    AMBER
+                })
+                .bg(if app.authorization_field == 3 {
+                    PANEL_2
+                } else {
+                    PANEL
+                })
+                .add_modifier(if app.authorization_field == 3 {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         )
-    };
-    let assertion_style = Style::default()
-        .fg(if app.authorization_confirmed {
-            GREEN
-        } else {
-            AMBER
-        })
-        .bg(if app.authorization_field == 8 {
-            PANEL_2
-        } else {
-            PANEL
-        });
-    if compact {
-        frame.render_widget(Paragraph::new(assertion).style(assertion_style), rows[8]);
-    } else {
-        frame.render_widget(
-            Paragraph::new(assertion)
-                .style(assertion_style)
-                .block(bordered("AUTHORIZATION ASSERTION")),
-            rows[8],
-        );
-    }
-    if rows[9].height > 0 {
-        render_guardrail(frame, rows[9]);
-    }
+        .block(bordered("CONFIRM  ·  Space toggle  ·  Enter continue")),
+        rows[4],
+    );
+
+    let note = "Passive receiver-only workflow. No deauth/injection. Only targets listed above can be selected. Details are saved in the engagement record.";
+    frame.render_widget(
+        Paragraph::new(note)
+            .style(Style::default().fg(MUTED))
+            .wrap(Wrap { trim: true })
+            .block(bordered("SCOPE GUARDRAIL")),
+        rows[5],
+    );
 }
 
-fn render_input(frame: &mut Frame<'_>, area: Rect, title: &'static str, value: &str, active: bool) {
+fn render_input(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &'static str,
+    value: &str,
+    active: bool,
+    hint: &str,
+) {
     let block =
         bordered(title).border_style(Style::default().fg(if active { GREEN } else { LINE }));
-    let display = if value.is_empty() { "…" } else { value };
-    frame.render_widget(
-        Paragraph::new(display)
-            .style(Style::default().fg(if value.is_empty() { MUTED } else { TEXT }))
-            .block(block),
-        area,
-    );
-}
-
-fn render_guardrail(frame: &mut Frame<'_>, area: Rect) {
-    let text = if area.width < 90 {
-        "AUTHORIZED ONLY  /  USER SOLELY RESPONSIBLE  /  AUTHOR DISCLAIMS LIABILITY"
+    let (display, style) = if value.is_empty() {
+        (hint, Style::default().fg(MUTED))
     } else {
-        "AUTHORIZED TARGETS ONLY  /  USER ASSUMES SOLE RESPONSIBILITY  /  AUTHOR DISCLAIMS LIABILITY TO MAXIMUM EXTENT"
+        (value, Style::default().fg(TEXT))
     };
-    frame.render_widget(
-        Paragraph::new(text)
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(AMBER).add_modifier(Modifier::BOLD)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(display).style(style).block(block), area);
 }
 
 fn render_adapter(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -811,9 +760,10 @@ fn render_manual_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
     render_input(
         frame,
         chunks[1],
-        "WORDLIST PATH — type, Backspace edits, Enter starts, Esc returns",
+        "Wordlist path",
         &app.wordlist_path,
         true,
+        "Type path · Backspace edit · Enter start · Esc back",
     );
     frame.render_widget(
         Paragraph::new(
@@ -1285,7 +1235,7 @@ fn render_log(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let help = match app.tab {
-        Tab::Authorize => "Tab fields  Space confirm  Enter continue",
+        Tab::Authorize => "Tab/↓ next  Space confirm  Enter continue",
         Tab::Adapter => "R refresh  ↑↓ select  Enter confirm",
         Tab::Discover => "S scan  +/- duration  ↑↓ select  Enter target",
         Tab::Capture => "C/Enter capture  V validate  +/- duration",
