@@ -1,4 +1,6 @@
-use crate::command::{binary, format_command, run_owned, run_privileged, run_privileged_script, shell_quote};
+use crate::command::{
+    binary, format_command, run_owned, run_privileged, run_privileged_script, shell_quote,
+};
 use crate::model::{AccessPoint, AuditResult, CaptureValidation, Engagement, WirelessInterface};
 use crate::parser::{
     parse_active_wifi_connections, parse_aircrack_output, parse_airodump_csv, parse_default_routes,
@@ -81,7 +83,16 @@ fn privileged_display(args: &[String]) -> String {
         })
         .unwrap_or(false)
     {
-        return format_command(OsStr::new("sh"), [OsStr::new("-c"), OsStr::new(&format_command(OsStr::new(&args[0]), args[1..].iter().map(OsStr::new)))]);
+        return format_command(
+            OsStr::new("sh"),
+            [
+                OsStr::new("-c"),
+                OsStr::new(&format_command(
+                    OsStr::new(&args[0]),
+                    args[1..].iter().map(OsStr::new),
+                )),
+            ],
+        );
     }
     // Keep logs explicit without depending on runtime sudo cache state.
     format!(
