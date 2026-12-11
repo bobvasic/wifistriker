@@ -1,4 +1,4 @@
-use crate::command::{binary, format_command, run_owned, run_privileged};
+use crate::command::{binary, format_command, run_owned, run_privileged, run_privileged_script, shell_quote};
 use crate::model::{AccessPoint, AuditResult, CaptureValidation, Engagement, WirelessInterface};
 use crate::parser::{
     parse_active_wifi_connections, parse_aircrack_output, parse_airodump_csv, parse_default_routes,
@@ -70,12 +70,24 @@ pub fn inventory() -> Result<WorkflowOutput<Vec<WirelessInterface>>> {
     })
 }
 
-fn privileged_command(args: &[String]) -> Result<String> {
-    let pkexec = binary("pkexec")?;
-    Ok(format_command(
-        pkexec.as_os_str(),
-        args.iter().map(OsStr::new),
-    ))
+fn privileged_display(args: &[String]) -> String {
+    if std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                let rest = line.strip_prefix("Uid:")?;
+                rest.split_whitespace().next().map(|uid| uid == "0")
+            })
+        })
+        .unwrap_or(false)
+    {
+        return format_command(OsStr::new("sh"), [OsStr::new("-c"), OsStr::new(&format_command(OsStr::new(&args[0]), args[1..].iter().map(OsStr::new)))]);
+    }
+    // Keep logs explicit without depending on runtime sudo cache state.
+    format!(
+        "# privileged: {}",
+        format_command(OsStr::new(&args[0]), args[1..].iter().map(OsStr::new))
+    )
 }
 
 fn run_privileged_logged(
@@ -83,9 +95,34 @@ fn run_privileged_logged(
     args: Vec<String>,
     accepted: &[i32],
 ) -> Result<()> {
-    logs.push(format!("$ {}", privileged_command(&args)?));
+    logs.push(format!("$ {}", privileged_display(&args)));
     run_privileged(args, accepted)?;
     Ok(())
+}
+
+fn run_privileged_batch(
+    logs: &mut Vec<String>,
+    commands: Vec<Vec<String>>,
+    accepted: &[i32],
+) -> Result<()> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    for command in &commands {
+        logs.push(format!("$ {}", privileged_display(command)));
+    }
+    let script = commands
+        .iter()
+        .map(|command| {
+            command
+                .iter()
+                .map(|arg| shell_quote(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" && ");
+    run_privileged_script(&script, accepted).map(|_| ())
 }
 
 pub fn enable_monitor_mode(
@@ -114,49 +151,39 @@ pub fn enable_monitor_mode(
         );
     }
     let transition = (|| {
-        run_privileged_logged(
+        run_privileged_batch(
             &mut logs,
             vec![
-                nmcli,
-                "device".into(),
-                "set".into(),
-                interface.clone(),
-                "managed".into(),
-                "no".into(),
-            ],
-            &[0],
-        )?;
-        run_privileged_logged(
-            &mut logs,
-            vec![
-                ip.clone(),
-                "link".into(),
-                "set".into(),
-                interface.clone(),
-                "down".into(),
-            ],
-            &[0],
-        )?;
-        run_privileged_logged(
-            &mut logs,
-            vec![
-                iw,
-                "dev".into(),
-                interface.clone(),
-                "set".into(),
-                "type".into(),
-                "monitor".into(),
-            ],
-            &[0],
-        )?;
-        run_privileged_logged(
-            &mut logs,
-            vec![
-                ip,
-                "link".into(),
-                "set".into(),
-                interface.clone(),
-                "up".into(),
+                vec![
+                    nmcli,
+                    "device".into(),
+                    "set".into(),
+                    interface.clone(),
+                    "managed".into(),
+                    "no".into(),
+                ],
+                vec![
+                    ip.clone(),
+                    "link".into(),
+                    "set".into(),
+                    interface.clone(),
+                    "down".into(),
+                ],
+                vec![
+                    iw,
+                    "dev".into(),
+                    interface.clone(),
+                    "set".into(),
+                    "type".into(),
+                    "monitor".into(),
+                ],
+                vec![
+                    ip,
+                    "link".into(),
+                    "set".into(),
+                    interface.clone(),
+                    "up".into(),
+                ],
             ],
             &[0],
         )?;
@@ -213,6 +240,7 @@ pub fn restore_interface(
     ];
     let mut logs = Vec::new();
     let mut errors = Vec::new();
+    // Best effort: run each step so a partial failure still attempts the rest.
     for command in commands {
         if let Err(error) = run_privileged_logged(&mut logs, command, &[0]) {
             errors.push(error.to_string());

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- Reduced repeated privilege prompts: reuses cached `sudo` credentials or root when available, and batches the monitor-mode transition into a single authentication prompt.
+- Made privilege backend selection explicit in preflight checks (`pkexec`/`sudo`/root) and kept best-effort adapter restoration.
+
 ## 1.0.0 — 2026-12-10
 
 - Fixed Authorize form input so digits and symbols (for example in BSSIDs) are entered as text instead of triggering tab shortcuts.
