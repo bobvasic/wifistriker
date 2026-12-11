@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.0 — 2026-12-10
+
+- Fixed Authorize form input so digits and symbols (for example in BSSIDs) are entered as text instead of triggering tab shortcuts.
+
 ## 0.2.6 — 2026-12-10
 
 - Simplified the Authorize step to three essentials (operator, authorization reference, in-scope targets) plus a single confirmation.

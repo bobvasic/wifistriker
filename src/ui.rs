@@ -1235,7 +1235,9 @@ fn render_log(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let help = match app.tab {
-        Tab::Authorize => "Tab/↓ next  Space confirm  Enter continue",
+        Tab::Authorize => {
+            "Type to fill  Tab/↓ next  Space confirm  Enter continue (use ←/→/1–6 after leaving field)"
+        }
         Tab::Adapter => "R refresh  ↑↓ select  Enter confirm",
         Tab::Discover => "S scan  +/- duration  ↑↓ select  Enter target",
         Tab::Capture => "C/Enter capture  V validate  +/- duration",

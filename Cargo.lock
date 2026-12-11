@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "wifistriker"
-version = "0.2.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",

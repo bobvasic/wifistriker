@@ -200,10 +200,10 @@ impl App {
             self.handle_audit(key);
             return;
         }
-        if matches!(key.code, KeyCode::Char('q'))
-            || (key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('c')))
-        {
+
+        let typing = self.tab == Tab::Authorize && self.authorization_field < 3;
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
             if self.task_running {
                 self.fail("A task is running. Wait for its bounded timeout before quitting.");
             } else {
@@ -211,23 +211,40 @@ impl App {
             }
             return;
         }
-        if let KeyCode::Char(character @ '1'..='6') = key.code {
-            self.tab = Tab::ALL[(character as u8 - b'1') as usize];
-            return;
-        }
-        match key.code {
-            KeyCode::Left if self.tab.index() > 0 => self.tab = Tab::ALL[self.tab.index() - 1],
-            KeyCode::Right if self.tab.index() + 1 < Tab::ALL.len() => {
-                self.tab = Tab::ALL[self.tab.index() + 1]
+
+        if !typing {
+            if matches!(key.code, KeyCode::Char('q')) {
+                if self.task_running {
+                    self.fail("A task is running. Wait for its bounded timeout before quitting.");
+                } else {
+                    self.should_quit = true;
+                }
+                return;
             }
-            _ => match self.tab {
-                Tab::Authorize => self.handle_authorize(key),
-                Tab::Adapter => self.handle_adapter(key),
-                Tab::Discover => self.handle_discover(key),
-                Tab::Capture => self.handle_capture(key),
-                Tab::Audit => self.handle_audit(key),
-                Tab::Report => self.handle_report(key),
-            },
+            if let KeyCode::Char(character @ '1'..='6') = key.code {
+                self.tab = Tab::ALL[(character as u8 - b'1') as usize];
+                return;
+            }
+            match key.code {
+                KeyCode::Left if self.tab.index() > 0 => {
+                    self.tab = Tab::ALL[self.tab.index() - 1];
+                    return;
+                }
+                KeyCode::Right if self.tab.index() + 1 < Tab::ALL.len() => {
+                    self.tab = Tab::ALL[self.tab.index() + 1];
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match self.tab {
+            Tab::Authorize => self.handle_authorize(key),
+            Tab::Adapter => self.handle_adapter(key),
+            Tab::Discover => self.handle_discover(key),
+            Tab::Capture => self.handle_capture(key),
+            Tab::Audit => self.handle_audit(key),
+            Tab::Report => self.handle_report(key),
         }
     }
 
