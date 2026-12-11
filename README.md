@@ -1,7 +1,7 @@
 # WiFiStriker
 
 <p align="center">
-  <img src="assets/wifistriker-hero-v2.png" alt="WiFiStriker open source Rust wireless security assessment terminal" width="100%">
+  <img src="assets/wifistriker-hero-v3.webp" alt="WiFiStriker native Rust terminal app for authorized Wi-Fi security assessments" width="100%">
 </p>
 
 > [!CAUTION]
