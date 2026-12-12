@@ -1,6 +1,10 @@
 # Changelog
 
-## 1.1.0
+## 1.1.1 — 2026-12-12
+
+- Removed BSSID entry from the first TUI step; operators now enter Wi-Fi names (SSIDs), and the BSSID is taken from the discovered access point they select.
+
+## 1.1.0 — 2026-12-11
 
 - Reduced repeated privilege prompts: reuses cached `sudo` credentials or root when available, and batches the monitor-mode transition into a single authentication prompt.
 - Made privilege backend selection explicit in preflight checks (`pkexec`/`sudo`/root) and kept best-effort adapter restoration.

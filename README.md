@@ -57,7 +57,7 @@ Supported package-manager families are Debian/Ubuntu/Kali (`apt`), Fedora/RHEL
 
 ## What it automates
 
-- Records the operator, written-authorization reference, and exact scope.
+- Records the operator, written-authorization reference, and authorized Wi-Fi names.
 - Detects Linux wireless interfaces and blocks selection of adapters carrying
   an active connection or the default route.
 - Moves a dedicated adapter into monitor mode with visible, argument-safe
@@ -80,9 +80,9 @@ Supported package-manager families are Debian/Ubuntu/Kali (`apt`), Fedora/RHEL
 
 WiFiStriker has several guardrails by design:
 
-1. Every engagement requires operator/contact details, authorization reference,
-   scope/owner, test window, in-scope targets, rules of engagement, explicit
-   sole-responsibility acknowledgment, and the exact phrase `AUTHORIZED`.
+1. Every engagement requires an operator, authorization reference, authorized
+   Wi-Fi name (SSID), and explicit sole-responsibility acknowledgment. The BSSID
+   is taken from the access point selected after passive discovery.
 2. Targets must come from the current passive discovery table.
 3. An interface carrying an active connection or the default route cannot be
    selected for monitor mode.
@@ -150,7 +150,7 @@ The numbered tabs are also keyboard shortcuts:
 
 | Step | Purpose | Main controls |
 |---|---|---|
-| `1` Authorize | Record operator, approval, and scope | `Tab`, `Space`, `Enter` |
+| `1` Authorize | Record operator, approval, and authorized SSIDs | `Tab`, `Space`, `Enter` |
 | `2` Adapter | Inspect and select the dedicated adapter | `R`, `↑/↓`, `Enter` |
 | `3` Discover | Run a bounded passive AP sweep | `S`, `+/-`, `↑/↓`, `Enter` |
 | `4` Capture | Wait passively for a natural handshake | `C`/`Enter`, `+/-` |

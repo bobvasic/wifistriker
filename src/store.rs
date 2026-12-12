@@ -35,8 +35,8 @@ impl EngagementStore {
         if authorization_reference.trim().len() < 3 {
             bail!("authorization reference is required (SOW/ticket)");
         }
-        if in_scope_targets.trim().len() < 2 {
-            bail!("list at least one in-scope SSID or BSSID");
+        if in_scope_targets.trim().is_empty() {
+            bail!("list at least one authorized Wi-Fi name (SSID)");
         }
         let now = Utc::now();
         let engagement_id = format!(
@@ -44,7 +44,7 @@ impl EngagementStore {
             now.format("%Y%m%dT%H%M%SZ"),
             &Uuid::new_v4().simple().to_string()[..8]
         );
-        let scope_note = format!("Authorized targets: {}", in_scope_targets.trim());
+        let scope_note = format!("Authorized SSIDs: {}", in_scope_targets.trim());
         let workspace = self.data_dir.join("engagements").join(format!(
             "{}-{}",
             engagement_id,
@@ -91,7 +91,7 @@ impl EngagementStore {
         };
         engagement.add_event(
             "engagement_created",
-            "Written authorization confirmed; in-scope targets recorded; operator accepted sole responsibility",
+            "Written authorization confirmed; authorized SSIDs recorded; operator accepted sole responsibility",
         );
         self.save(&engagement)?;
         Ok(engagement)
@@ -163,9 +163,7 @@ mod tests {
     fn creates_private_engagement_state() {
         let temporary = tempfile::tempdir().unwrap();
         let store = EngagementStore::new(Some(temporary.path().to_owned())).unwrap();
-        let engagement = store
-            .create("Operator", "SOW-42", "AA:BB:CC:DD:EE:FF OfficeWiFi")
-            .unwrap();
+        let engagement = store.create("Operator", "SOW-42", "OfficeWiFi").unwrap();
         assert!(engagement.workspace.join("engagement.json").is_file());
         let mode = fs::metadata(engagement.workspace.join("engagement.json"))
             .unwrap()
@@ -174,6 +172,6 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(engagement.authorization_reference, "SOW-42");
-        assert_eq!(engagement.in_scope_targets, "AA:BB:CC:DD:EE:FF OfficeWiFi");
+        assert_eq!(engagement.in_scope_targets, "OfficeWiFi");
     }
 }

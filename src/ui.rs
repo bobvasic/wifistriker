@@ -256,10 +256,10 @@ fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
     render_input(
         frame,
         rows[3],
-        "In-scope targets",
+        "Authorized Wi-Fi names",
         &app.in_scope_targets,
         app.authorization_field == 2,
-        "SSID or BSSID, comma-separated",
+        "SSID names, comma-separated",
     );
 
     let check = if app.authorization_confirmed {
@@ -293,7 +293,7 @@ fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
         rows[4],
     );
 
-    let note = "Passive receiver-only workflow. No deauth/injection. Only targets listed above can be selected. Details are saved in the engagement record.";
+    let note = "Passive receiver-only workflow. No deauth/injection. The BSSID is taken from the network selected after discovery; it is not entered here. Details are saved in the engagement record.";
     frame.render_widget(
         Paragraph::new(note)
             .style(Style::default().fg(MUTED))

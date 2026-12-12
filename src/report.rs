@@ -97,7 +97,7 @@ Engagement ID: `{}`\n\n\
 - Authorization reference: {}\n\
 - Authorized scope: {}\n\
 - Authorized test window: {}\n\
-- In-scope targets (SSID/BSSID/identifiers): {}\n\
+- Authorized Wi-Fi names (SSIDs): {}\n\
 - Rules of engagement: {}\n\
 - Operator acknowledgment: written authorization confirmed; sole legal responsibility accepted\n\n\
 ## Target and evidence\n\n\
@@ -195,7 +195,7 @@ mod tests {
             authorization_reference: "SOW-1".into(),
             scope_note: "authorized scope".into(),
             authorized_window: "window".into(),
-            in_scope_targets: "AA:BB:CC:DD:EE:FF".into(),
+            in_scope_targets: "OfficeWiFi".into(),
             rules_of_engagement: "passive only".into(),
             workspace: PathBuf::from("/tmp/test"),
             interface: None,

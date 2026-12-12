@@ -466,14 +466,10 @@ impl App {
             self.fail("Create an authorized engagement first.");
             return;
         };
-        let scope = engagement.in_scope_targets.to_ascii_lowercase();
-        let bssid = target.bssid.to_ascii_lowercase();
-        let essid = target.essid.to_ascii_lowercase();
-        let in_scope = scope.contains(&bssid)
-            || (!essid.is_empty() && essid != "<hidden>" && scope.contains(&essid));
+        let in_scope = ssid_is_authorized(&engagement.in_scope_targets, &target.essid);
         if !in_scope {
             self.fail(format!(
-                "Selected target {} ({}) is not listed in engagement in-scope targets. Update the engagement scope before proceeding.",
+                "Selected network {} ({}) is not listed by SSID in the authorized Wi-Fi names. Update step 1 before proceeding.",
                 target.essid, target.bssid
             ));
             return;
@@ -1058,6 +1054,14 @@ impl App {
     }
 }
 
+fn ssid_is_authorized(authorized_ssids: &str, ssid: &str) -> bool {
+    !ssid.is_empty()
+        && ssid != "<hidden>"
+        && authorized_ssids
+            .split(',')
+            .any(|authorized| authorized.trim().eq_ignore_ascii_case(ssid))
+}
+
 fn expand_tilde(value: &str) -> PathBuf {
     if value == "~" {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from(value));
@@ -1167,5 +1171,23 @@ impl App {
         } else {
             self.fail("No .cap captures found in the engagement workspace.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ssid_is_authorized;
+
+    #[test]
+    fn authorizes_comma_separated_ssids_without_a_bssid() {
+        assert!(ssid_is_authorized("OfficeWiFi, Guest", "OfficeWiFi"));
+        assert!(ssid_is_authorized("OfficeWiFi, Guest", "guest"));
+    }
+
+    #[test]
+    fn rejects_bssid_only_hidden_and_partial_matches() {
+        assert!(!ssid_is_authorized("AA:BB:CC:DD:EE:FF", "OfficeWiFi"));
+        assert!(!ssid_is_authorized("OfficeWiFi", "<hidden>"));
+        assert!(!ssid_is_authorized("MainOfficeWiFi", "OfficeWiFi"));
     }
 }

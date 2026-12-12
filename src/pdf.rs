@@ -64,7 +64,7 @@ pub fn export(e: &Engagement) -> Result<PathBuf> {
             format!("Authorization reference: {}", e.authorization_reference),
             format!("Authorized scope: {}", e.scope_note),
             format!("Authorized test window: {}", vs(&e.authorized_window)),
-            format!("In-scope targets: {}", vs(&e.in_scope_targets)),
+            format!("Authorized Wi-Fi names (SSIDs): {}", vs(&e.in_scope_targets)),
             format!("Rules of engagement: {}", vs(&e.rules_of_engagement)),
             "Operator acknowledgment: written authorization confirmed; sole legal responsibility accepted.".into(),
         ]),
