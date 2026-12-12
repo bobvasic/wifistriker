@@ -226,13 +226,12 @@ fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Length(3),
-            Constraint::Length(3),
             Constraint::Min(3),
         ])
         .split(area.inner(Margin::new(2, 1)));
 
     frame.render_widget(
-        Paragraph::new("Authorized assessment only. 3 fields, one confirmation, then Continue.")
+        Paragraph::new("Authorized assessment only. 2 fields, one confirmation, then Continue.")
             .style(Style::default().fg(MUTED)),
         rows[0],
     );
@@ -253,15 +252,6 @@ fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
         app.authorization_field == 1,
         "SOW / ticket / written approval ID",
     );
-    render_input(
-        frame,
-        rows[3],
-        "Authorized Wi-Fi names",
-        &app.in_scope_targets,
-        app.authorization_field == 2,
-        "SSID names, comma-separated",
-    );
-
     let check = if app.authorization_confirmed {
         "[✓]"
     } else {
@@ -269,7 +259,7 @@ fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
     frame.render_widget(
         Paragraph::new(format!(
-            "{check} I have written authorization for these targets and accept sole responsibility."
+            "{check} I have written authorization for this assessment and accept sole responsibility."
         ))
         .style(
             Style::default()
@@ -278,28 +268,28 @@ fn render_authorize(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 } else {
                     AMBER
                 })
-                .bg(if app.authorization_field == 3 {
+                .bg(if app.authorization_field == 2 {
                     PANEL_2
                 } else {
                     PANEL
                 })
-                .add_modifier(if app.authorization_field == 3 {
+                .add_modifier(if app.authorization_field == 2 {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
                 }),
         )
         .block(bordered("CONFIRM  ·  Space toggle  ·  Enter continue")),
-        rows[4],
+        rows[3],
     );
 
-    let note = "Passive receiver-only workflow. No deauth/injection. The BSSID is taken from the network selected after discovery; it is not entered here. Details are saved in the engagement record.";
+    let note = "Passive receiver-only workflow. No network name or BSSID is entered in this step. Target details are recorded automatically when a discovered network is selected.";
     frame.render_widget(
         Paragraph::new(note)
             .style(Style::default().fg(MUTED))
             .wrap(Wrap { trim: true })
             .block(bordered("SCOPE GUARDRAIL")),
-        rows[5],
+        rows[4],
     );
 }
 
@@ -1315,5 +1305,26 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| draw(frame, &app)).unwrap();
         }
+    }
+
+    #[test]
+    fn authorize_step_has_no_network_input() {
+        let temporary = tempfile::tempdir().unwrap();
+        let app = App::new(Some(temporary.path().to_owned())).unwrap();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Operator"));
+        assert!(rendered.contains("Authorization reference"));
+        assert!(!rendered.contains("Authorized Wi-Fi names"));
+        assert!(!rendered.contains("SSID names"));
     }
 }

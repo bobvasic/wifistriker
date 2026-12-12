@@ -97,7 +97,7 @@ Engagement ID: `{}`\n\n\
 - Authorization reference: {}\n\
 - Authorized scope: {}\n\
 - Authorized test window: {}\n\
-- Authorized Wi-Fi names (SSIDs): {}\n\
+- Selected Wi-Fi name (SSID): {}\n\
 - Rules of engagement: {}\n\
 - Operator acknowledgment: written authorization confirmed; sole legal responsibility accepted\n\n\
 ## Target and evidence\n\n\

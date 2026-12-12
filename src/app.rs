@@ -102,7 +102,6 @@ pub struct App {
     pub logs: Vec<String>,
     pub operator: String,
     pub authorization_reference: String,
-    pub in_scope_targets: String,
     pub authorization_confirmed: bool,
     pub authorization_field: usize,
     pub engagement: Option<Engagement>,
@@ -148,12 +147,11 @@ impl App {
             task_detail: String::new(),
             task_started_at: None,
             task_total_secs: None,
-            status: "Fill 3 fields, confirm authorization, then press Enter to continue."
+            status: "Fill 2 fields, confirm authorization, then press Enter to continue."
                 .to_owned(),
             logs,
             operator: String::new(),
             authorization_reference: String::new(),
-            in_scope_targets: String::new(),
             authorization_confirmed: false,
             authorization_field: 0,
             engagement: None,
@@ -201,7 +199,7 @@ impl App {
             return;
         }
 
-        let typing = self.tab == Tab::Authorize && self.authorization_field < 3;
+        let typing = self.tab == Tab::Authorize && self.authorization_field < 2;
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
             if self.task_running {
@@ -251,25 +249,25 @@ impl App {
     fn handle_authorize(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Tab | KeyCode::Down => {
-                self.authorization_field = (self.authorization_field + 1) % 4
+                self.authorization_field = (self.authorization_field + 1) % 3
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.authorization_field = (self.authorization_field + 3) % 4
+                self.authorization_field = (self.authorization_field + 2) % 3
             }
-            KeyCode::Char(' ') if self.authorization_field == 3 => {
+            KeyCode::Char(' ') if self.authorization_field == 2 => {
                 self.authorization_confirmed = !self.authorization_confirmed;
             }
-            KeyCode::Enter if self.authorization_field == 3 => {
+            KeyCode::Enter if self.authorization_field == 2 => {
                 self.authorization_confirmed = true;
                 self.create_engagement();
             }
-            KeyCode::Backspace if self.authorization_field < 3 => {
+            KeyCode::Backspace if self.authorization_field < 2 => {
                 self.current_authorization_input().pop();
             }
-            KeyCode::Char(character) if self.authorization_field < 3 => {
+            KeyCode::Char(character) if self.authorization_field < 2 => {
                 self.current_authorization_input().push(character)
             }
-            KeyCode::Enter if self.authorization_field < 3 => {
+            KeyCode::Enter if self.authorization_field < 2 => {
                 self.authorization_field += 1;
             }
             _ => {}
@@ -279,8 +277,7 @@ impl App {
     fn current_authorization_input(&mut self) -> &mut String {
         match self.authorization_field {
             0 => &mut self.operator,
-            1 => &mut self.authorization_reference,
-            _ => &mut self.in_scope_targets,
+            _ => &mut self.authorization_reference,
         }
     }
 
@@ -289,11 +286,10 @@ impl App {
             self.fail("Confirm written authorization and sole responsibility before continuing.");
             return;
         }
-        match self.store.create(
-            &self.operator,
-            &self.authorization_reference,
-            &self.in_scope_targets,
-        ) {
+        match self
+            .store
+            .create(&self.operator, &self.authorization_reference)
+        {
             Ok(engagement) => {
                 self.logs
                     .push(format!("Engagement created: {}", engagement.engagement_id));
@@ -466,21 +462,18 @@ impl App {
             self.fail("Create an authorized engagement first.");
             return;
         };
-        let in_scope = ssid_is_authorized(&engagement.in_scope_targets, &target.essid);
-        if !in_scope {
-            self.fail(format!(
-                "Selected network {} ({}) is not listed by SSID in the authorized Wi-Fi names. Update step 1 before proceeding.",
-                target.essid, target.bssid
-            ));
-            return;
-        }
+        engagement.in_scope_targets = target.essid.clone();
+        engagement.scope_note = format!(
+            "Target selected after passive discovery: {} ({})",
+            target.essid, target.bssid
+        );
         engagement.target_bssid = Some(target.bssid.clone());
         engagement.target_essid = Some(target.essid.clone());
         engagement.target_channel = Some(target.channel);
         engagement.add_event(
             "target_selected",
             format!(
-                "{}; {}; channel {} (confirmed in-scope)",
+                "{}; {}; channel {} (selected after passive discovery)",
                 target.essid, target.bssid, target.channel
             ),
         );
@@ -489,7 +482,7 @@ impl App {
             return;
         }
         self.status = format!(
-            "Target: {} · {} · channel {} (in scope)",
+            "Target: {} · {} · channel {} (selected)",
             target.essid, target.bssid, target.channel
         );
         self.tab = Tab::Capture;
@@ -1053,15 +1046,6 @@ impl App {
         self.logs.push(self.status.clone());
     }
 }
-
-fn ssid_is_authorized(authorized_ssids: &str, ssid: &str) -> bool {
-    !ssid.is_empty()
-        && ssid != "<hidden>"
-        && authorized_ssids
-            .split(',')
-            .any(|authorized| authorized.trim().eq_ignore_ascii_case(ssid))
-}
-
 fn expand_tilde(value: &str) -> PathBuf {
     if value == "~" {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from(value));
@@ -1176,18 +1160,34 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::ssid_is_authorized;
+    use super::*;
 
     #[test]
-    fn authorizes_comma_separated_ssids_without_a_bssid() {
-        assert!(ssid_is_authorized("OfficeWiFi, Guest", "OfficeWiFi"));
-        assert!(ssid_is_authorized("OfficeWiFi, Guest", "guest"));
-    }
+    fn records_target_only_after_discovery_selection() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        app.engagement = Some(app.store.create("Operator", "SOW-42").unwrap());
+        app.access_points.push(AccessPoint {
+            bssid: "AA:BB:CC:DD:EE:FF".into(),
+            channel: 6,
+            privacy: "WPA2".into(),
+            cipher: "CCMP".into(),
+            authentication: "PSK".into(),
+            power: -42,
+            beacons: 100,
+            essid: "OfficeWiFi".into(),
+        });
 
-    #[test]
-    fn rejects_bssid_only_hidden_and_partial_matches() {
-        assert!(!ssid_is_authorized("AA:BB:CC:DD:EE:FF", "OfficeWiFi"));
-        assert!(!ssid_is_authorized("OfficeWiFi", "<hidden>"));
-        assert!(!ssid_is_authorized("MainOfficeWiFi", "OfficeWiFi"));
+        app.select_access_point();
+
+        let engagement = app.engagement.as_ref().unwrap();
+        assert_eq!(engagement.in_scope_targets, "OfficeWiFi");
+        assert_eq!(engagement.target_essid.as_deref(), Some("OfficeWiFi"));
+        assert_eq!(
+            engagement.target_bssid.as_deref(),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
+        assert_eq!(engagement.target_channel, Some(6));
+        assert_eq!(app.tab, Tab::Capture);
     }
 }

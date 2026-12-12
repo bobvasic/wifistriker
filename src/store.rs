@@ -23,20 +23,12 @@ impl EngagementStore {
         Ok(Self { data_dir })
     }
 
-    pub fn create(
-        &self,
-        operator: &str,
-        authorization_reference: &str,
-        in_scope_targets: &str,
-    ) -> Result<Engagement> {
+    pub fn create(&self, operator: &str, authorization_reference: &str) -> Result<Engagement> {
         if operator.trim().is_empty() {
             bail!("operator name is required");
         }
         if authorization_reference.trim().len() < 3 {
             bail!("authorization reference is required (SOW/ticket)");
-        }
-        if in_scope_targets.trim().is_empty() {
-            bail!("list at least one authorized Wi-Fi name (SSID)");
         }
         let now = Utc::now();
         let engagement_id = format!(
@@ -44,7 +36,7 @@ impl EngagementStore {
             now.format("%Y%m%dT%H%M%SZ"),
             &Uuid::new_v4().simple().to_string()[..8]
         );
-        let scope_note = format!("Authorized SSIDs: {}", in_scope_targets.trim());
+        let scope_note = "Target pending passive discovery selection".to_owned();
         let workspace = self.data_dir.join("engagements").join(format!(
             "{}-{}",
             engagement_id,
@@ -61,7 +53,7 @@ impl EngagementStore {
             authorization_reference: authorization_reference.trim().to_owned(),
             scope_note,
             authorized_window: String::new(),
-            in_scope_targets: in_scope_targets.trim().to_owned(),
+            in_scope_targets: String::new(),
             rules_of_engagement:
                 "Passive receiver-only assessment; no deauth/injection; authorized targets only; stop on request."
                     .to_owned(),
@@ -91,7 +83,7 @@ impl EngagementStore {
         };
         engagement.add_event(
             "engagement_created",
-            "Written authorization confirmed; authorized SSIDs recorded; operator accepted sole responsibility",
+            "Written authorization confirmed; target will be recorded from passive discovery; operator accepted sole responsibility",
         );
         self.save(&engagement)?;
         Ok(engagement)
@@ -163,7 +155,7 @@ mod tests {
     fn creates_private_engagement_state() {
         let temporary = tempfile::tempdir().unwrap();
         let store = EngagementStore::new(Some(temporary.path().to_owned())).unwrap();
-        let engagement = store.create("Operator", "SOW-42", "OfficeWiFi").unwrap();
+        let engagement = store.create("Operator", "SOW-42").unwrap();
         assert!(engagement.workspace.join("engagement.json").is_file());
         let mode = fs::metadata(engagement.workspace.join("engagement.json"))
             .unwrap()
@@ -172,6 +164,7 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(engagement.authorization_reference, "SOW-42");
-        assert_eq!(engagement.in_scope_targets, "OfficeWiFi");
+        assert!(engagement.in_scope_targets.is_empty());
+        assert!(engagement.target_bssid.is_none());
     }
 }

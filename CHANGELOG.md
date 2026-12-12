@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2 — 2026-12-12
+
+- Removed network input from the Authorize step entirely; operators now enter only their identity and authorization reference, while SSID/BSSID details are recorded from the discovered access point they select.
+
 ## 1.1.1 — 2026-12-12
 
 - Removed BSSID entry from the first TUI step; operators now enter Wi-Fi names (SSIDs), and the BSSID is taken from the discovered access point they select.
