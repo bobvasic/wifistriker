@@ -47,6 +47,7 @@ test ! -e "$prefix/share/icons/hicolor/scalable/apps/wifistriker.svg"
 
 if [ "${WIFISTRIKER_TEST_SYSTEM_INSTALL:-0}" = "1" ]; then
     system_prefix="/opt/wifistriker-installer-test-$$"
+    sudo install -d -m 0755 "$system_prefix"
     WIFISTRIKER_ARCH=x86_64 \
     WIFISTRIKER_SKIP_DEPENDENCIES=1 \
     WIFISTRIKER_PRIVILEGE_SETUP=1 \
