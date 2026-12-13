@@ -47,11 +47,11 @@ test ! -e "$prefix/share/icons/hicolor/scalable/apps/wifistriker.svg"
 
 if [ "${WIFISTRIKER_TEST_SYSTEM_INSTALL:-0}" = "1" ]; then
     system_prefix="/opt/wifistriker-installer-test-$$"
-    WIFISTRICKER_ARCH=x86_64 \
-    WIFISTRICKER_SKIP_DEPENDENCIES=1 \
-    WIFISTRICKER_PRIVILEGE_SETUP=1 \
-    WIFISTRICKER_RELEASE_BASE_URL="file://$release_dir" \
-    WIFISTRICKER_ALLOW_INSECURE=1 \
+    WIFISTRIKER_ARCH=x86_64 \
+    WIFISTRIKER_SKIP_DEPENDENCIES=1 \
+    WIFISTRIKER_PRIVILEGE_SETUP=1 \
+    WIFISTRIKER_RELEASE_BASE_URL="file://$release_dir" \
+    WIFISTRIKER_ALLOW_INSECURE=1 \
         sh "$repo_root/install.sh" --prefix "$system_prefix"
 
     test "$(stat -c %u "$system_prefix/libexec/wifistriker-privileged")" = "0"
@@ -64,8 +64,8 @@ if [ "${WIFISTRIKER_TEST_SYSTEM_INSTALL:-0}" = "1" ]; then
     test "$helper_status" -ne 0
     grep -Fq "unsupported action or argument count" <<<"$helper_output"
 
-    WIFISTRICKER_PREFIX="$system_prefix" \
-    WIFISTRICKER_PRIVILEGE_SETUP=1 \
+    WIFISTRIKER_PREFIX="$system_prefix" \
+    WIFISTRIKER_PRIVILEGE_SETUP=1 \
         sh "$repo_root/install.sh" --uninstall
     test ! -e "/etc/sudoers.d/wifistriker-$(id -u)"
     sudo find "$system_prefix" -depth -type d -empty -delete
