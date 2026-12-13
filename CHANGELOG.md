@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.3 — 2026-12-13
+
+- Prevented Step 2 from opening without an engagement and automatically finalizes a valid, confirmed Step 1 when navigating forward.
+- Redirects invalid adapter actions to Step 1 with a clear instruction instead of allowing discovery and failing later with a missing-engagement error.
+
 ## 1.1.2 — 2026-12-12
 
 - Removed network input from the Authorize step entirely; operators now enter only their identity and authorization reference, while SSID/BSSID details are recorded from the discovered access point they select.

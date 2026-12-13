@@ -220,16 +220,16 @@ impl App {
                 return;
             }
             if let KeyCode::Char(character @ '1'..='6') = key.code {
-                self.tab = Tab::ALL[(character as u8 - b'1') as usize];
+                self.navigate_to(Tab::ALL[(character as u8 - b'1') as usize]);
                 return;
             }
             match key.code {
                 KeyCode::Left if self.tab.index() > 0 => {
-                    self.tab = Tab::ALL[self.tab.index() - 1];
+                    self.navigate_to(Tab::ALL[self.tab.index() - 1]);
                     return;
                 }
                 KeyCode::Right if self.tab.index() + 1 < Tab::ALL.len() => {
-                    self.tab = Tab::ALL[self.tab.index() + 1];
+                    self.navigate_to(Tab::ALL[self.tab.index() + 1]);
                     return;
                 }
                 _ => {}
@@ -244,6 +244,30 @@ impl App {
             Tab::Audit => self.handle_audit(key),
             Tab::Report => self.handle_report(key),
         }
+    }
+
+    fn navigate_to(&mut self, destination: Tab) {
+        if destination == Tab::Authorize || self.engagement.is_some() {
+            self.tab = destination;
+            return;
+        }
+
+        if self.tab == Tab::Authorize && self.authorization_confirmed {
+            self.create_engagement();
+            if self.engagement.is_some() {
+                self.tab = destination;
+            }
+            return;
+        }
+
+        self.redirect_to_authorize();
+    }
+
+    fn redirect_to_authorize(&mut self) {
+        self.tab = Tab::Authorize;
+        self.status =
+            "Complete Step 1 and confirm written authorization before continuing.".to_owned();
+        self.logs.push(self.status.clone());
     }
 
     fn handle_authorize(&mut self, key: KeyEvent) {
@@ -302,6 +326,10 @@ impl App {
     }
 
     fn handle_adapter(&mut self, key: KeyEvent) {
+        if self.engagement.is_none() {
+            self.redirect_to_authorize();
+            return;
+        }
         match key.code {
             KeyCode::Char('r') | KeyCode::Char('R') => self.spawn_inventory(),
             KeyCode::Up => self.interface_index = self.interface_index.saturating_sub(1),
@@ -1189,5 +1217,47 @@ mod tests {
         );
         assert_eq!(engagement.target_channel, Some(6));
         assert_eq!(app.tab, Tab::Capture);
+    }
+
+    #[test]
+    fn blocks_adapter_navigation_until_step_one_is_complete() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        app.authorization_field = 2;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+
+        assert_eq!(app.tab, Tab::Authorize);
+        assert!(app.engagement.is_none());
+        assert!(app.status.contains("Complete Step 1"));
+    }
+
+    #[test]
+    fn confirmed_navigation_creates_engagement_before_opening_adapter() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        app.operator = "Operator".into();
+        app.authorization_reference = "SOW-42".into();
+        app.authorization_confirmed = true;
+        app.authorization_field = 2;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+
+        assert_eq!(app.tab, Tab::Adapter);
+        assert!(app.engagement.is_some());
+        assert!(!app.status.starts_with("ERROR:"));
+    }
+
+    #[test]
+    fn adapter_actions_redirect_invalid_state_to_authorize() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        app.tab = Tab::Adapter;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+
+        assert_eq!(app.tab, Tab::Authorize);
+        assert!(!app.task_running);
+        assert!(app.status.contains("Complete Step 1"));
     }
 }
