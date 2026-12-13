@@ -42,6 +42,7 @@ jobs:
           mkdir -p "dist/package-${{ matrix.target }}"
           cp "$binary" "dist/package-${{ matrix.target }}/wifistriker"
           cp packaging/wifistriker.desktop.in packaging/wifistriker.svg \
+            packaging/wifistriker-privileged \
             "dist/package-${{ matrix.target }}/"
           archive="dist/wifistriker-${{ matrix.target }}.tar.gz"
           tar -C "dist/package-${{ matrix.target }}" -czf "$archive" .

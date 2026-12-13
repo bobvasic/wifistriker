@@ -40,10 +40,12 @@ curl --proto '=https' --tlsv1.2 -fsSL \
   https://raw.githubusercontent.com/bobvasic/wifistriker/main/install.sh | sh
 ```
 
-The installer asks for `sudo` when needed, detects x86-64 or ARM64, installs
-missing host wireless utilities through the Linux package manager, downloads a
-prebuilt static binary, verifies its SHA-256 checksum, and adds WiFiStriker to
-the application menu. Rust and Cargo are not required.
+The installer asks for administrator approval during installation, detects
+x86-64 or ARM64, installs missing host wireless utilities, downloads and
+verifies a prebuilt static binary, and adds WiFiStriker to the application
+menu. It also installs a root-owned, argument-validating helper so normal
+WiFiStriker sessions do not repeatedly request the administrator password.
+Rust and Cargo are not required.
 
 After installation:
 
@@ -88,7 +90,8 @@ WiFiStriker has several guardrails by design:
 3. An interface carrying an active connection or the default route cannot be
    selected for monitor mode.
 4. Capture commands are bounded by `timeout` and never include deauthentication.
-5. Commands are executed as argument vectors, never through a shell.
+5. Privileged operations go through a root-owned helper that accepts only
+   validated monitor, restore, passive-scan, and passive-capture actions.
 6. Engagement directories use mode `0700`; state and reports use `0600`.
 7. Capture evidence is recorded with size/SHA-256 and handshake validation can be
    checked before the offline audit.
@@ -105,19 +108,21 @@ See [DISCLAIMER.md](DISCLAIMER.md) for the complete legal notice and
 
 - Linux
 - A dedicated monitor-mode-capable Wi-Fi adapter
-- A PolicyKit authentication agent for `pkexec`
-- `aircrack-ng`, `airodump-ng`, `curl`, `iw`, `ip`, and NetworkManager's `nmcli`
+- `aircrack-ng`, `airodump-ng`, `curl`, `iw`, `ip`, `rfkill`, `setpriv`,
+  `sudo`, and NetworkManager's `nmcli`
 
 The one-command installer handles the software requirements. For manual
 installation on Ubuntu/Debian:
 
 ```bash
 sudo apt update
-sudo apt install aircrack-ng curl iw iproute2 network-manager policykit-1
+sudo apt install aircrack-ng curl iw iproute2 network-manager rfkill sudo
 ```
 
-Do not launch the whole TUI as root. WiFiStriker uses `pkexec` only for the
-small set of commands that change interface state or capture raw 802.11 frames.
+Do not launch the whole TUI as root. The default installer grants the invoking
+user passwordless access only to WiFiStriker's root-owned scoped helper—not to
+arbitrary administrator commands. Re-run the installer to repair or refresh
+that authorization.
 
 ## Build from source
 

@@ -360,7 +360,7 @@ impl App {
             }
             Err(error) => {
                 let _ = sender.send(TaskMessage::Inventory {
-                    result: Err(error.to_string()),
+                    result: Err(format!("{error:#}")),
                     logs: vec![],
                 });
             }
@@ -451,7 +451,7 @@ impl App {
                     Err(error) => {
                         let _ = sender.send(TaskMessage::Scan {
                             engagement,
-                            result: Err(error.to_string()),
+                            result: Err(format!("{error:#}")),
                             logs,
                             monitor_active,
                         });
@@ -472,7 +472,7 @@ impl App {
                 Err(error) => {
                     let _ = sender.send(TaskMessage::Scan {
                         engagement,
-                        result: Err(error.to_string()),
+                        result: Err(format!("{error:#}")),
                         logs,
                         monitor_active,
                     });
@@ -569,7 +569,7 @@ impl App {
                 Err(error) => {
                     let _ = sender.send(TaskMessage::Capture {
                         engagement,
-                        result: Err(error.to_string()),
+                        result: Err(format!("{error:#}")),
                         logs: vec![],
                     });
                 }
@@ -609,7 +609,7 @@ impl App {
                 Err(error) => {
                     let _ = sender.send(TaskMessage::ValidateCapture {
                         engagement,
-                        result: Err(error.to_string()),
+                        result: Err(format!("{error:#}")),
                         logs: vec![],
                     });
                 }
@@ -670,9 +670,9 @@ impl App {
                         logs.extend(download_logs);
                         Ok(path)
                     }
-                    Err(error) => Err(error.to_string()),
+                    Err(error) => Err(format!("{error:#}")),
                 },
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(format!("{error:#}")),
             };
             let _ = sender.send(TaskMessage::Wordlist {
                 result,
@@ -739,7 +739,7 @@ impl App {
                 Err(error) => {
                     let _ = sender.send(TaskMessage::Audit {
                         engagement,
-                        result: Err(error.to_string()),
+                        result: Err(format!("{error:#}")),
                         logs: vec![],
                     });
                 }
@@ -819,7 +819,7 @@ impl App {
             Err(error) => {
                 let _ = sender.send(TaskMessage::Restore {
                     engagement,
-                    result: Err(error.to_string()),
+                    result: Err(format!("{error:#}")),
                     logs: vec![],
                 });
             }

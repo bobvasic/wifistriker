@@ -1,0 +1,221 @@
+#!/bin/sh
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+LC_ALL=C
+export LC_ALL
+umask 077
+
+fail() {
+    printf '%s\n' "wifistriker-privileged: $*" >&2
+    exit 1
+}
+
+require_root() {
+    [ "$(id -u)" -eq 0 ] || fail "must run as root"
+}
+
+validate_interface() {
+    interface=$1
+    case "$interface" in
+        ""|*[!A-Za-z0-9_.-]*) fail "invalid wireless interface" ;;
+    esac
+    [ -e "/sys/class/net/$interface" ] || fail "wireless interface does not exist: $interface"
+}
+
+require_inactive_interface() {
+    interface=$1
+    if ip route show default | awk -v target="$interface" '
+        { for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) == target) found = 1 }
+        END { exit(found ? 0 : 1) }
+    '; then
+        fail "refusing monitor mode on the default-route interface: $interface"
+    fi
+
+    state=$(nmcli -t -f DEVICE,STATE device status |
+        awk -F: -v target="$interface" '$1 == target { print $2; exit }')
+    case "$state" in
+        connected*|connecting*) fail "refusing monitor mode on an active interface: $interface" ;;
+    esac
+}
+
+unblock_interface() {
+    interface=$1
+    for rfkill_device in "/sys/class/net/$interface/phy80211"/rfkill*; do
+        [ -d "$rfkill_device" ] || continue
+        [ "$(cat "$rfkill_device/hard")" = "0" ] || fail "$interface is hardware-blocked"
+        if [ "$(cat "$rfkill_device/soft")" = "1" ]; then
+            rfkill unblock "$(cat "$rfkill_device/index")"
+        fi
+    done
+}
+
+require_monitor_interface() {
+    interface=$1
+    iw dev "$interface" info | awk '$1 == "type" && $2 == "monitor" { found = 1 } END { exit(found ? 0 : 1) }' ||
+        fail "$interface is not in monitor mode"
+}
+
+validate_duration() {
+    duration=$1
+    minimum=$2
+    maximum=$3
+    case "$duration" in
+        ""|*[!0-9]*) fail "invalid duration" ;;
+    esac
+    [ "$duration" -ge "$minimum" ] && [ "$duration" -le "$maximum" ] ||
+        fail "duration must be between $minimum and $maximum seconds"
+}
+
+validate_prefix() {
+    prefix=$1
+    case "$prefix" in
+        /*) ;;
+        *) fail "output prefix must be absolute" ;;
+    esac
+    parent=$(dirname "$prefix")
+    base=$(basename "$prefix")
+    case "$base" in
+        ""|*[!A-Za-z0-9_.-]*) fail "invalid output prefix" ;;
+    esac
+    [ -d "$parent" ] || fail "output directory does not exist"
+    [ ! -L "$parent" ] || fail "output directory cannot be a symbolic link"
+    caller_uid=${SUDO_UID:-0}
+    caller_gid=${SUDO_GID:-0}
+    case "$caller_uid:$caller_gid" in
+        *[!0-9:]*|:*) fail "invalid caller identity" ;;
+    esac
+    [ "$(stat -c %u "$parent")" = "$caller_uid" ] ||
+        fail "output directory is not owned by the invoking user"
+}
+
+move_staged_output() {
+    staging=$1
+    prefix=$2
+    parent=$(dirname "$prefix")
+    base=$(basename "$prefix")
+    caller_uid=${SUDO_UID:-0}
+    caller_gid=${SUDO_GID:-0}
+    chown -R "$caller_uid:$caller_gid" "$staging"
+    for staged_file in "$staging/$base"*; do
+        [ -f "$staged_file" ] || continue
+        setpriv --reuid "$caller_uid" --regid "$caller_gid" --clear-groups -- \
+            mv -- "$staged_file" "$parent/$(basename "$staged_file")"
+    done
+}
+
+start_monitor() {
+    interface=$1
+    validate_interface "$interface"
+    require_inactive_interface "$interface"
+
+    completed=0
+    restore_on_failure() {
+        status=$?
+        trap - EXIT HUP INT TERM
+        if [ "$completed" -ne 1 ]; then
+            ip link set "$interface" down >/dev/null 2>&1 || true
+            iw dev "$interface" set type managed >/dev/null 2>&1 || true
+            ip link set "$interface" up >/dev/null 2>&1 || true
+            nmcli device set "$interface" managed yes >/dev/null 2>&1 || true
+        fi
+        exit "$status"
+    }
+    trap restore_on_failure EXIT HUP INT TERM
+
+    nmcli device set "$interface" managed no
+    unblock_interface "$interface"
+    ip link set "$interface" down
+    iw dev "$interface" set type monitor
+    ip link set "$interface" up
+    require_monitor_interface "$interface"
+
+    completed=1
+    trap - EXIT HUP INT TERM
+}
+
+stop_monitor() {
+    interface=$1
+    validate_interface "$interface"
+    unblock_interface "$interface"
+    status=0
+    ip link set "$interface" down || status=1
+    iw dev "$interface" set type managed || status=1
+    ip link set "$interface" up || status=1
+    nmcli device set "$interface" managed yes || status=1
+    exit "$status"
+}
+
+run_scan() {
+    interface=$1
+    duration=$2
+    prefix=$3
+    validate_interface "$interface"
+    require_monitor_interface "$interface"
+    validate_duration "$duration" 15 900
+    validate_prefix "$prefix"
+    base=$(basename "$prefix")
+    staging=$(mktemp -d /run/wifistriker-output.XXXXXX)
+    cleanup_staging() {
+        rm -rf -- "$staging"
+    }
+    trap cleanup_staging EXIT HUP INT TERM
+    staged_prefix=$staging/$base
+
+    set +e
+    timeout --signal=INT "$duration" airodump-ng \
+        --band abg --write-interval 1 --write "$staged_prefix" --output-format csv "$interface"
+    status=$?
+    set -e
+    move_staged_output "$staging" "$prefix"
+    trap - EXIT HUP INT TERM
+    cleanup_staging
+    exit "$status"
+}
+
+run_capture() {
+    interface=$1
+    duration=$2
+    bssid=$3
+    channel=$4
+    prefix=$5
+    validate_interface "$interface"
+    require_monitor_interface "$interface"
+    validate_duration "$duration" 30 7200
+    printf '%s\n' "$bssid" | grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' ||
+        fail "invalid BSSID"
+    case "$channel" in
+        ""|*[!0-9]*) fail "invalid channel" ;;
+    esac
+    [ "$channel" -ge 1 ] && [ "$channel" -le 233 ] || fail "invalid channel"
+    validate_prefix "$prefix"
+    base=$(basename "$prefix")
+    staging=$(mktemp -d /run/wifistriker-output.XXXXXX)
+    cleanup_staging() {
+        rm -rf -- "$staging"
+    }
+    trap cleanup_staging EXIT HUP INT TERM
+    staged_prefix=$staging/$base
+
+    set +e
+    timeout --signal=INT "$duration" airodump-ng \
+        --bssid "$bssid" --channel "$channel" --write-interval 1 \
+        --write "$staged_prefix" --output-format pcap,csv "$interface"
+    status=$?
+    set -e
+    move_staged_output "$staging" "$prefix"
+    trap - EXIT HUP INT TERM
+    cleanup_staging
+    exit "$status"
+}
+
+require_root
+action=${1:-}
+case "$action:$#" in
+    monitor-start:2) start_monitor "$2" ;;
+    monitor-stop:2) stop_monitor "$2" ;;
+    scan:4) run_scan "$2" "$3" "$4" ;;
+    capture:6) run_capture "$2" "$3" "$4" "$5" "$6" ;;
+    *) fail "unsupported action or argument count" ;;
+esac

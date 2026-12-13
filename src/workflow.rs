@@ -1,5 +1,6 @@
 use crate::command::{
-    binary, format_command, run_owned, run_privileged, run_privileged_script, shell_quote,
+    binary, format_command, privileged_helper, run_owned, run_privileged, run_privileged_helper,
+    run_privileged_script, shell_quote,
 };
 use crate::model::{AccessPoint, AuditResult, CaptureValidation, Engagement, WirelessInterface};
 use crate::parser::{
@@ -136,6 +137,63 @@ fn run_privileged_batch(
     run_privileged_script(&script, accepted).map(|_| ())
 }
 
+fn run_privileged_best_effort_batch(
+    logs: &mut Vec<String>,
+    commands: Vec<Vec<String>>,
+) -> Result<()> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    for command in &commands {
+        logs.push(format!("$ {}", privileged_display(command)));
+    }
+    let operations = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{} || status=1",
+                command
+                    .iter()
+                    .map(|arg| shell_quote(arg))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let script = format!("status=0; {operations}; exit \"$status\"");
+    run_privileged_script(&script, &[0]).map(|_| ())
+}
+
+fn rfkill_unblock_commands(interface: &str) -> Result<Vec<Vec<String>>> {
+    let directory = Path::new("/sys/class/net").join(interface).join("phy80211");
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Ok(Vec::new());
+    };
+    let mut commands = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("rfkill") {
+            continue;
+        }
+        let path = entry.path();
+        if fs::read_to_string(path.join("hard"))?.trim() == "1" {
+            bail!(
+                "{interface} is hardware-blocked; enable the physical Wi-Fi switch before scanning"
+            );
+        }
+        if fs::read_to_string(path.join("soft"))?.trim() == "1" {
+            let index = fs::read_to_string(path.join("index"))?.trim().to_owned();
+            commands.push(vec![
+                binary("rfkill")?.display().to_string(),
+                "unblock".into(),
+                index,
+            ]);
+        }
+    }
+    Ok(commands)
+}
+
 pub fn enable_monitor_mode(
     engagement: &mut Engagement,
     store: &EngagementStore,
@@ -162,17 +220,23 @@ pub fn enable_monitor_mode(
         );
     }
     let transition = (|| {
-        run_privileged_batch(
-            &mut logs,
-            vec![
-                vec![
-                    nmcli,
-                    "device".into(),
-                    "set".into(),
-                    interface.clone(),
-                    "managed".into(),
-                    "no".into(),
-                ],
+        if privileged_helper().is_some() {
+            logs.push(format!(
+                "$ # scoped helper: monitor-start {}",
+                shell_quote(&interface)
+            ));
+            run_privileged_helper(vec!["monitor-start".into(), interface.clone()], &[0])?;
+        } else {
+            let mut commands = vec![vec![
+                nmcli,
+                "device".into(),
+                "set".into(),
+                interface.clone(),
+                "managed".into(),
+                "no".into(),
+            ]];
+            commands.extend(rfkill_unblock_commands(&interface)?);
+            commands.extend([
                 vec![
                     ip.clone(),
                     "link".into(),
@@ -195,9 +259,21 @@ pub fn enable_monitor_mode(
                     interface.clone(),
                     "up".into(),
                 ],
-            ],
-            &[0],
-        )?;
+            ]);
+            run_privileged_batch(&mut logs, commands, &[0])?;
+        }
+
+        let verified = inventory()?
+            .value
+            .into_iter()
+            .find(|candidate| candidate.name == interface)
+            .context("wireless interface disappeared during monitor-mode transition")?;
+        if verified.mode != "monitor" {
+            bail!(
+                "monitor-mode verification failed for {interface}: interface type is {}",
+                verified.mode
+            );
+        }
         Ok::<(), anyhow::Error>(())
     })();
     if let Err(error) = transition {
@@ -217,7 +293,20 @@ pub fn restore_interface(
         .interface
         .clone()
         .context("no selected interface to restore")?;
-    let commands = vec![
+    if privileged_helper().is_some() {
+        let mut logs = vec![format!(
+            "$ # scoped helper: monitor-stop {}",
+            shell_quote(&interface)
+        )];
+        run_privileged_helper(vec!["monitor-stop".into(), interface.clone()], &[0])?;
+        engagement.add_event("interface_restore", "completed");
+        store.save(engagement)?;
+        logs.push(format!("Restored {interface} to managed mode."));
+        return Ok(WorkflowOutput { value: (), logs });
+    }
+
+    let mut commands = rfkill_unblock_commands(&interface)?;
+    commands.extend([
         vec![
             binary("ip")?.display().to_string(),
             "link".into(),
@@ -248,27 +337,19 @@ pub fn restore_interface(
             "managed".into(),
             "yes".into(),
         ],
-    ];
+    ]);
     let mut logs = Vec::new();
-    let mut errors = Vec::new();
-    // Best effort: run each step so a partial failure still attempts the rest.
-    for command in commands {
-        if let Err(error) = run_privileged_logged(&mut logs, command, &[0]) {
-            errors.push(error.to_string());
-        }
-    }
+    let restore = run_privileged_best_effort_batch(&mut logs, commands);
     engagement.add_event(
         "interface_restore",
-        if errors.is_empty() {
+        if restore.is_ok() {
             "completed".to_owned()
         } else {
-            format!("completed with {} error(s)", errors.len())
+            "completed with one or more errors".to_owned()
         },
     );
     store.save(engagement)?;
-    if !errors.is_empty() {
-        bail!("{}", errors.join("; "));
-    }
+    restore?;
     Ok(WorkflowOutput { value: (), logs })
 }
 
@@ -285,23 +366,41 @@ pub fn passive_scan(
     let prefix = engagement
         .workspace
         .join(format!("scan-{}", Utc::now().format("%Y%m%dT%H%M%SZ")));
-    let args = vec![
-        binary("timeout")?.display().to_string(),
-        "--signal=INT".into(),
-        duration.to_string(),
-        binary("airodump-ng")?.display().to_string(),
-        "--band".into(),
-        "abg".into(),
-        "--write-interval".into(),
-        "1".into(),
-        "--write".into(),
-        prefix.display().to_string(),
-        "--output-format".into(),
-        "csv".into(),
-        interface,
-    ];
     let mut logs = Vec::new();
-    run_privileged_logged(&mut logs, args, &[0, 124, 130])?;
+    if privileged_helper().is_some() {
+        logs.push(format!(
+            "$ # scoped helper: scan {} {} {}",
+            shell_quote(&interface),
+            duration,
+            shell_quote(&prefix.display().to_string())
+        ));
+        run_privileged_helper(
+            vec![
+                "scan".into(),
+                interface,
+                duration.to_string(),
+                prefix.display().to_string(),
+            ],
+            &[0, 124, 130],
+        )?;
+    } else {
+        let args = vec![
+            binary("timeout")?.display().to_string(),
+            "--signal=INT".into(),
+            duration.to_string(),
+            binary("airodump-ng")?.display().to_string(),
+            "--band".into(),
+            "abg".into(),
+            "--write-interval".into(),
+            "1".into(),
+            "--write".into(),
+            prefix.display().to_string(),
+            "--output-format".into(),
+            "csv".into(),
+            interface,
+        ];
+        run_privileged_logged(&mut logs, args, &[0, 124, 130])?;
+    }
     let csv = matching_files(&engagement.workspace, prefix.file_name().unwrap(), ".csv")?
         .pop()
         .context("discovery completed without an airodump CSV file")?;
@@ -344,25 +443,47 @@ pub fn capture_handshake(
     let prefix = engagement
         .workspace
         .join(format!("capture-{}", Utc::now().format("%Y%m%dT%H%M%SZ")));
-    let args = vec![
-        binary("timeout")?.display().to_string(),
-        "--signal=INT".into(),
-        duration.to_string(),
-        binary("airodump-ng")?.display().to_string(),
-        "--bssid".into(),
-        bssid.clone(),
-        "--channel".into(),
-        channel.to_string(),
-        "--write-interval".into(),
-        "1".into(),
-        "--write".into(),
-        prefix.display().to_string(),
-        "--output-format".into(),
-        "pcap,csv".into(),
-        interface,
-    ];
     let mut logs = Vec::new();
-    run_privileged_logged(&mut logs, args, &[0, 124, 130])?;
+    if privileged_helper().is_some() {
+        logs.push(format!(
+            "$ # scoped helper: capture {} {} {} {} {}",
+            shell_quote(&interface),
+            duration,
+            bssid,
+            channel,
+            shell_quote(&prefix.display().to_string())
+        ));
+        run_privileged_helper(
+            vec![
+                "capture".into(),
+                interface,
+                duration.to_string(),
+                bssid.clone(),
+                channel.to_string(),
+                prefix.display().to_string(),
+            ],
+            &[0, 124, 130],
+        )?;
+    } else {
+        let args = vec![
+            binary("timeout")?.display().to_string(),
+            "--signal=INT".into(),
+            duration.to_string(),
+            binary("airodump-ng")?.display().to_string(),
+            "--bssid".into(),
+            bssid.clone(),
+            "--channel".into(),
+            channel.to_string(),
+            "--write-interval".into(),
+            "1".into(),
+            "--write".into(),
+            prefix.display().to_string(),
+            "--output-format".into(),
+            "pcap,csv".into(),
+            interface,
+        ];
+        run_privileged_logged(&mut logs, args, &[0, 124, 130])?;
+    }
     let captures = matching_files(&engagement.workspace, prefix.file_name().unwrap(), ".cap")?;
     if captures.is_empty() {
         bail!("capture completed without a .cap file");

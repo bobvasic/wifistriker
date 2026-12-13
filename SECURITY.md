@@ -35,7 +35,9 @@ recovered credential as sensitive.
   after use.
 - Managed dictionaries are downloaded from pinned URLs, verified with pinned
   SHA-256 digests, and cached in a private `0700` directory.
-- External tools are called without a shell, reducing command-injection risk.
+- Unprivileged external tools are called with argument vectors. Installed
+  privileged operations use a root-owned helper with fixed actions and strict
+  validation for interfaces, durations, BSSIDs, channels, and output paths.
 
 These controls do not replace full-disk encryption, a secure desktop session,
 or an engagement-specific evidence-handling procedure. A terminal recorder,
@@ -48,9 +50,13 @@ engagement's retention and deletion requirements to them.
 
 ## Privilege boundary
 
-Run WiFiStriker as the normal desktop user. The program invokes `pkexec` only
-for interface-mode changes and raw passive capture. It does not install a setuid
-binary or ask users to run the entire TUI as root.
+Run WiFiStriker as the normal desktop user. The default system installer places
+an immutable helper under `/usr/local/libexec` and grants only the installing
+user passwordless sudo access to that helper. The helper accepts four bounded
+actions: monitor start, monitor stop, passive discovery, and passive capture.
+It rejects active/default-route interfaces, invalid arguments, unowned output
+directories, and unsupported actions. It does not install a setuid binary or
+grant unrestricted sudo access, and the TUI itself never runs as root.
 
 ## Reporting a vulnerability
 

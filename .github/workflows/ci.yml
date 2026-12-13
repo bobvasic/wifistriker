@@ -26,7 +26,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck install.sh scripts/test-installer.sh
+          shellcheck install.sh scripts/test-installer.sh packaging/wifistriker-privileged
           sh -n install.sh
+          sh -n packaging/wifistriker-privileged
           bash -n scripts/test-installer.sh
-          bash scripts/test-installer.sh
+          WIFISTRIKER_TEST_SYSTEM_INSTALL=1 bash scripts/test-installer.sh

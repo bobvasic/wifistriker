@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -60,6 +61,44 @@ fn is_root() -> bool {
 
 fn sudo_available() -> bool {
     binary("sudo").is_ok()
+}
+
+pub fn privileged_helper() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let prefix = executable.parent()?.parent()?;
+    let helper = prefix.join("libexec/wifistriker-privileged");
+    let helper_directory = helper.parent()?.metadata().ok()?;
+    let metadata = helper.metadata().ok()?;
+    if !helper_directory.is_dir()
+        || helper_directory.uid() != 0
+        || helper_directory.permissions().mode() & 0o022 != 0
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.permissions().mode() & 0o022 != 0
+    {
+        return None;
+    }
+    Some(helper)
+}
+
+pub fn run_privileged_helper(args: Vec<String>, accepted: &[i32]) -> Result<RunOutput> {
+    if args.is_empty() {
+        bail!("refusing to run the privileged helper without an action");
+    }
+    let helper = privileged_helper().context(
+        "the scoped WiFiStriker privilege helper is unavailable; reinstall WiFiStriker to configure one-time authorization",
+    )?;
+    if is_root() {
+        return run_owned(helper, args, accepted);
+    }
+    let sudo = binary("sudo").context(
+        "sudo is required for the scoped WiFiStriker privilege helper; reinstall WiFiStriker",
+    )?;
+    let mut argv = vec!["-n".to_owned(), helper.display().to_string()];
+    argv.extend(args);
+    run_owned(sudo, argv, accepted).context(
+        "passwordless access to the scoped WiFiStriker helper is not configured; reinstall WiFiStriker",
+    )
 }
 
 pub fn run(program: &OsStr, args: &[&OsStr], accepted: &[i32]) -> Result<RunOutput> {
@@ -141,14 +180,17 @@ pub fn preflight() -> Vec<(String, Option<PathBuf>)> {
         .iter()
         .map(|name| ((*name).to_owned(), binary(name).ok()))
         .collect();
-    // pkexec is required only when we cannot use root/sudo.
-    let escalation = if is_root() {
+    // Installed releases use the scoped helper. Source builds retain the
+    // sudo/pkexec fallback for development and explicit testing.
+    let escalation = if privileged_helper().is_some() {
+        privileged_helper()
+    } else if is_root() {
         Some(PathBuf::from("root"))
     } else if sudo_available() {
         binary("sudo").ok()
     } else {
         binary("pkexec").ok()
     };
-    checks.push(("pkexec/sudo".to_owned(), escalation));
+    checks.push(("scoped helper/sudo/pkexec".to_owned(), escalation));
     checks
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.4 — 2026-12-13
+
+- Fixed monitor-mode startup when the selected adapter is soft-blocked by unblocking only that adapter and verifying the resulting monitor interface.
+- Added a root-owned, argument-validating helper with a per-user scoped sudo rule, configured once during system installation, to eliminate repeated runtime administrator prompts without granting unrestricted root access.
+- Batched fallback restoration into one authorization request and now displays complete error chains for actionable diagnostics.
+
 ## 1.1.3 — 2026-12-13
 
 - Prevented Step 2 from opening without an engagement and automatically finalizes a valid, confirmed Step 1 when navigating forward.

@@ -8,6 +8,7 @@ SKIP_DEPENDENCIES=${WIFISTRIKER_SKIP_DEPENDENCIES:-0}
 ARCH_OVERRIDE=${WIFISTRIKER_ARCH:-}
 BASE_URL_OVERRIDE=${WIFISTRIKER_RELEASE_BASE_URL:-}
 ALLOW_INSECURE=${WIFISTRIKER_ALLOW_INSECURE:-0}
+PRIVILEGE_SETUP=${WIFISTRIKER_PRIVILEGE_SETUP:-auto}
 UNINSTALL=0
 
 say() {
@@ -29,6 +30,7 @@ Options:
   --prefix PATH         Installation prefix (default: /usr/local)
   --release VERSION     Release tag such as v0.1.0 (default: latest)
   --skip-dependencies   Do not install missing host utilities
+  --no-privilege-setup  Do not configure the scoped passwordless helper
   --uninstall           Remove the application, launcher, and icon
   -h, --help            Show this help
 
@@ -36,6 +38,7 @@ Environment equivalents:
   WIFISTRIKER_PREFIX
   WIFISTRIKER_VERSION
   WIFISTRIKER_SKIP_DEPENDENCIES=1
+  WIFISTRIKER_PRIVILEGE_SETUP=0
 EOF
 }
 
@@ -53,6 +56,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --skip-dependencies)
             SKIP_DEPENDENCIES=1
+            shift
+            ;;
+        --no-privilege-setup)
+            PRIVILEGE_SETUP=0
             shift
             ;;
         --uninstall)
@@ -82,6 +89,17 @@ esac
 case "$SKIP_DEPENDENCIES:$ALLOW_INSECURE" in
     0:0|0:1|1:0|1:1) ;;
     *) fail "installer boolean environment values must be 0 or 1" ;;
+esac
+case "$PRIVILEGE_SETUP" in
+    auto)
+        if [ "$PREFIX" = "/usr/local" ]; then
+            PRIVILEGE_SETUP=1
+        else
+            PRIVILEGE_SETUP=0
+        fi
+        ;;
+    0|1) ;;
+    *) fail "WIFISTRIKER_PRIVILEGE_SETUP must be auto, 0, or 1" ;;
 esac
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -122,8 +140,13 @@ remove_installation() {
     say "Removing application files from $PREFIX"
     as_install_root rm -f \
         "$PREFIX/bin/wifistriker" \
+        "$PREFIX/libexec/wifistriker-privileged" \
         "$PREFIX/share/applications/wifistriker.desktop" \
         "$PREFIX/share/icons/hicolor/scalable/apps/wifistriker.svg"
+    if [ "$PRIVILEGE_SETUP" -eq 1 ]; then
+        runtime_uid=$(id -u)
+        as_system_root rm -f "/etc/sudoers.d/wifistriker-$runtime_uid"
+    fi
     say "Uninstalled. Engagement evidence under the user's data directory was preserved."
 }
 
@@ -138,7 +161,7 @@ say "Terms: https://github.com/$REPOSITORY/blob/main/DISCLAIMER.md"
 
 missing_commands() {
     missing=""
-    for command_name in aircrack-ng airodump-ng curl ip iw nmcli pkexec timeout; do
+    for command_name in aircrack-ng airodump-ng curl ip iw nmcli rfkill setpriv sudo timeout; do
         if ! command -v "$command_name" >/dev/null 2>&1; then
             missing="$missing $command_name"
         fi
@@ -164,17 +187,17 @@ install_dependencies() {
     if command -v apt-get >/dev/null 2>&1; then
         as_system_root apt-get update
         as_system_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            aircrack-ng curl iw iproute2 network-manager policykit-1 ca-certificates
+            aircrack-ng curl iw iproute2 network-manager rfkill sudo ca-certificates
     elif command -v dnf >/dev/null 2>&1; then
-        as_system_root dnf install -y aircrack-ng curl iw iproute NetworkManager polkit ca-certificates
+        as_system_root dnf install -y aircrack-ng curl iw iproute NetworkManager util-linux sudo ca-certificates
     elif command -v pacman >/dev/null 2>&1; then
         as_system_root pacman -S --needed --noconfirm \
-            aircrack-ng curl iw iproute2 networkmanager polkit ca-certificates
+            aircrack-ng curl iw iproute2 networkmanager util-linux sudo ca-certificates
     elif command -v zypper >/dev/null 2>&1; then
         as_system_root zypper --non-interactive install \
-            aircrack-ng curl iw iproute2 NetworkManager polkit ca-certificates
+            aircrack-ng curl iw iproute2 NetworkManager util-linux sudo ca-certificates
     else
-        fail "unsupported package manager; install aircrack-ng, curl, iw, iproute2, NetworkManager, and PolicyKit"
+        fail "unsupported package manager; install aircrack-ng, curl, iw, iproute2, NetworkManager, rfkill, and sudo"
     fi
 
     remaining=$(missing_commands)
@@ -248,13 +271,42 @@ download "$base_url/$artifact.sha256" "$temporary/$artifact.sha256"
 )
 tar -xzf "$temporary/$artifact" -C "$temporary"
 [ -x "$temporary/wifistriker" ] || fail "release archive does not contain the executable"
+[ -x "$temporary/wifistriker-privileged" ] || fail "release archive does not contain the privileged helper"
 
 say "Installing native application into $PREFIX"
 as_install_root install -d \
     "$PREFIX/bin" \
+    "$PREFIX/libexec" \
     "$PREFIX/share/applications" \
     "$PREFIX/share/icons/hicolor/scalable/apps"
 as_install_root install -m 0755 "$temporary/wifistriker" "$PREFIX/bin/wifistriker"
+as_install_root install -m 0755 \
+    "$temporary/wifistriker-privileged" \
+    "$PREFIX/libexec/wifistriker-privileged"
+
+if [ "$PRIVILEGE_SETUP" -eq 1 ]; then
+    command -v visudo >/dev/null 2>&1 || fail "visudo is required for scoped privilege setup"
+    install_user=$(id -un)
+    install_uid=$(id -u)
+    case "$install_user" in
+        ""|*[!A-Za-z0-9_.-]*) fail "cannot configure privileges for this user name" ;;
+    esac
+    helper_directory=$PREFIX/libexec
+    helper_owner=$(stat -c %u "$helper_directory")
+    helper_mode=$(stat -c %a "$helper_directory")
+    if [ "$helper_owner" -ne 0 ] || [ $((0$helper_mode & 022)) -ne 0 ]; then
+        fail "refusing passwordless privilege setup because $helper_directory is not root-owned and protected"
+    fi
+    sudoers_file=$temporary/wifistriker-sudoers
+    printf '%s ALL=(root) NOPASSWD: %s/libexec/wifistriker-privileged *\n' \
+        "$install_user" "$PREFIX" > "$sudoers_file"
+    as_system_root visudo -cf "$sudoers_file" >/dev/null
+    as_system_root install -m 0440 \
+        "$sudoers_file" "/etc/sudoers.d/wifistriker-$install_uid"
+    say "Configured one-time, scoped Wi-Fi privileges for $install_user."
+else
+    say "Scoped passwordless privilege setup was skipped."
+fi
 
 sed "s|@PREFIX@|$PREFIX|g" \
     "$temporary/wifistriker.desktop.in" > "$temporary/wifistriker.desktop"
