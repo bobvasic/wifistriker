@@ -123,7 +123,7 @@ echo verified > "$gh_mode"
 run_installer --prefix "$prefix"
 expect_installed "verified archive"
 expect_output "verified archive" "Build provenance verified"
-grep -Eq -- "^attestation verify /.*/wifistriker-$target[.]tar[.]gz " "$gh_log" ||
+grep -Eq -- "^attestation verify /.*/wifistriker-${target}[.]tar[.]gz " "$gh_log" ||
     fail "gh was not asked to verify the downloaded archive: $(cat "$gh_log")"
 grep -Fq -- "--repo bobvasic/wifistriker --signer-workflow bobvasic/wifistriker/.github/workflows/release.yml" "$gh_log" ||
     fail "the check does not name the repository and its release workflow: $(cat "$gh_log")"
