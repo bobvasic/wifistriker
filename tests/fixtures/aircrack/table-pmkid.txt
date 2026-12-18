@@ -1,0 +1,18 @@
+Reading packets, please wait...
+Opening test-pmkid.pcap
+[0KRead 2 packets.
+
+   #  BSSID              ESSID                     Encryption
+
+   1  00:12:BF:77:16:2D  WLAN-771698               WPA (0 handshake, with PMKID)
+
+Choosing first network as target.
+
+Reading packets, please wait...
+Opening test-pmkid.pcap
+[0KRead 2 packets.
+
+1 potential targets
+
+Please specify a dictionary (option -w).
+

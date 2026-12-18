@@ -1,0 +1,10 @@
+ERROR: Opening dictionary /nonexistent.txt failed (No such file or directory)
+ERROR: Opening dictionary /nonexistent.txt failed (No such file or directory)
+Reading packets, please wait...
+Opening wpa.cap
+[0KRead 13 packets.
+
+1 potential targets
+
+Please specify a dictionary (option -w).
+

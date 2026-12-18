@@ -1,11 +1,10 @@
-use crate::command::{binary, format_command, run_owned};
-use crate::store::EngagementStore;
+use crate::command::{CommandFailed, Invocation, Stopped};
+use crate::store::{EngagementStore, write_private};
+use crate::workflow::{TaskContext, sha256_file};
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug)]
@@ -107,90 +106,199 @@ pub const TOP_WORDLISTS: [WordlistSpec; 5] = [
     },
 ];
 
-pub fn download_wordlist(
-    spec: WordlistSpec,
-    store: &EngagementStore,
-) -> Result<(PathBuf, Vec<String>)> {
-    let directory = store.wordlists_dir();
-    fs::create_dir_all(&directory)?;
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-    let destination = spec.local_path(store);
-    let partial = directory.join(format!(".{}.part", spec.filename));
-    let mut logs = Vec::new();
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|data| data.len()).unwrap_or(0)
+}
 
-    if destination.is_file() && verify_sha256(&destination, spec.sha256)? {
-        logs.push(format!("Using verified cached wordlist: {}", spec.name));
-        return Ok((destination, logs));
-    }
-    if destination.exists() {
+/// Downloads `spec` into the managed wordlist directory, resuming a partial
+/// download when there is one, and keeps the file only if its SHA-256 matches
+/// the pinned value.
+pub fn download_wordlist(context: &mut TaskContext, spec: WordlistSpec) -> Result<PathBuf> {
+    let directory = context.store.wordlists_dir();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    let destination = spec.local_path(&context.store);
+    let partial = directory.join(format!(".{}.part", spec.filename));
+
+    if destination.is_file() {
+        context.progress.set(format!("Verifying {}.", spec.name));
+        if verify_sha256(&destination, spec.sha256)? {
+            context
+                .logs
+                .push(format!("Using verified cached wordlist: {}", spec.name));
+            return Ok(destination);
+        }
         fs::remove_file(&destination)?;
-        logs.push(format!(
+        context.logs.push(format!(
             "Removed a checksum-mismatched copy of {}.",
             spec.name
         ));
     }
 
-    let curl = binary("curl")?;
-    let arguments = vec![
-        "--fail".to_owned(),
-        "--location".to_owned(),
-        "--proto".to_owned(),
-        "=https".to_owned(),
-        "--tlsv1.2".to_owned(),
-        "--retry".to_owned(),
-        "3".to_owned(),
-        "--continue-at".to_owned(),
-        "-".to_owned(),
-        "--output".to_owned(),
-        partial.display().to_string(),
-        spec.url.to_owned(),
-    ];
-    logs.push(format!(
-        "$ {}",
-        format_command(curl.as_os_str(), arguments.iter().map(String::as_str))
-    ));
-    run_owned(curl, arguments, &[0])
-        .with_context(|| format!("failed to download {}", spec.name))?;
-    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600))?;
+    // A download that finished but was never verified (the program was
+    // closed at that moment) must not be sent back to the server: asking to
+    // resume past the end of a file is an error.
+    if partial.is_file() && file_size(&partial) >= spec.download_bytes {
+        context
+            .progress
+            .set(format!("Verifying the earlier download of {}.", spec.name));
+        if verify_sha256(&partial, spec.sha256)? {
+            fs::set_permissions(&partial, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&partial, &destination)?;
+            context.logs.push(format!(
+                "Verified the earlier download of {} ({}, {}, {}).",
+                spec.name,
+                spec.download_size(),
+                spec.candidates,
+                spec.license
+            ));
+            return Ok(destination);
+        }
+        fs::remove_file(&partial)?;
+        context.logs.push(format!(
+            "Removed an earlier download of {} that failed verification.",
+            spec.name
+        ));
+    }
+
+    let curl = context.system.tool("curl")?;
+    let mut resuming = file_size(&partial) > 0;
+    loop {
+        // Created here so that the file is private from its first byte.
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&partial)
+            .with_context(|| format!("could not create {}", partial.display()))?;
+        let invocation = Invocation::new(&curl)
+            .args([
+                "--fail",
+                "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--tlsv1.2",
+                "--silent",
+                "--show-error",
+                "--retry",
+                "3",
+                "--connect-timeout",
+                "20",
+                // Give up on a transfer that stalls instead of waiting forever.
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "60",
+                "--continue-at",
+                "-",
+                "--output",
+            ])
+            .arg(&partial)
+            .arg(spec.url);
+        context.logs.push(format!("$ {}", invocation.display()));
+        let progress = context.progress.clone();
+        let result = invocation.run_observed(&context.cancel, &mut |_| {
+            let received = file_size(&partial);
+            progress.set(format!(
+                "{} of {} downloaded",
+                precise_bytes(received),
+                precise_bytes(spec.download_bytes)
+            ));
+            progress.set_ratio(Some(received as f64 / spec.download_bytes.max(1) as f64));
+        });
+        match result {
+            Ok(output) if output.cancelled => {
+                context.logs.push(format!(
+                    "Download of {} stopped; the partial file is kept and the next download resumes it.",
+                    spec.name
+                ));
+                return Err(Stopped.into());
+            }
+            Ok(_) => break,
+            // The server may refuse to continue a partial file; start over
+            // once before giving up. Any other failure (no network, a
+            // stalled transfer) leaves what was received for the next try.
+            Err(error) if resuming && resume_was_refused(&error) => {
+                resuming = false;
+                fs::remove_file(&partial)?;
+                context.logs.push(format!(
+                    "Could not resume the partial download ({}); starting over.",
+                    last_line(&format!("{error:#}"))
+                ));
+            }
+            Err(error) => {
+                if file_size(&partial) > 0 {
+                    context.logs.push(format!(
+                        "Download of {} failed; the partial file is kept and the next download resumes it.",
+                        spec.name
+                    ));
+                }
+                return Err(error.context(format!("failed to download {}", spec.name)));
+            }
+        }
+    }
+
+    context.progress.set(format!("Verifying {}.", spec.name));
+    context.progress.set_ratio(None);
     if !verify_sha256(&partial, spec.sha256)? {
         fs::remove_file(&partial)?;
-        bail!("SHA-256 verification failed for {}", spec.name);
+        bail!(
+            "SHA-256 verification failed for {}; the download was discarded",
+            spec.name
+        );
     }
     fs::rename(&partial, &destination)?;
-    logs.push(format!(
+    context.logs.push(format!(
         "Verified {} ({}, {}, {}).",
         spec.name,
         spec.download_size(),
         spec.candidates,
         spec.license
     ));
-    Ok((destination, logs))
+    Ok(destination)
+}
+
+/// Whether curl failed because the server would not continue the partial
+/// file, as opposed to failing for a reason that leaves the file usable.
+fn resume_was_refused(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailed>()
+        .is_some_and(|failure| match failure.status {
+            // 33: the server does not serve ranges. 36: the download cannot
+            // be continued.
+            Some(33 | 36) => true,
+            // With --fail an HTTP error is status 22, and 416 is the answer
+            // to a range that cannot be served.
+            Some(22) => failure.output.contains("416"),
+            _ => false,
+        })
+}
+
+fn last_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("no details")
+        .chars()
+        .take(160)
+        .collect()
 }
 
 pub fn verify_sha256(path: &Path, expected: &str) -> Result<bool> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    let digest = hasher.finalize();
-    let mut actual = String::with_capacity(64);
-    for byte in digest {
-        write!(&mut actual, "{byte:02x}")?;
-    }
-    Ok(actual == expected)
+    Ok(sha256_file(path)? == expected)
 }
 
 pub fn write_catalog_attribution(store: &EngagementStore) -> Result<()> {
     let directory = store.wordlists_dir();
-    fs::create_dir_all(&directory)?;
-    let destination = directory.join("SOURCES.txt");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
     let mut contents = String::from(
         "WiFiStriker managed wordlists\n\nUse only within an explicitly authorized assessment.\n\n",
     );
@@ -201,15 +309,7 @@ pub fn write_catalog_attribution(store: &EngagementStore) -> Result<()> {
             spec.name, spec.id, spec.source, spec.url, spec.sha256, spec.license
         )?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(destination)?;
-    use std::io::Write as IoWrite;
-    IoWrite::write_all(&mut file, contents.as_bytes())?;
-    Ok(())
+    write_private(&directory.join("SOURCES.txt"), contents.as_bytes())
 }
 
 fn human_bytes(bytes: u64) -> String {
@@ -222,9 +322,86 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+fn precise_bytes(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::{CancelToken, System};
+    use crate::workflow::{MonitorState, Progress};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// "wifistriker\n"
+    const FIXTURE_SHA256: &str = "4bb97e06abac2c82df8e7d41fe50d675f18d1f24fe98147cf68fdb6c1b701e33";
+    const FIXTURE: WordlistSpec = WordlistSpec {
+        id: "fixture",
+        name: "Fixture",
+        description: "",
+        source: "",
+        url: "https://wordlists.invalid/fixture.txt",
+        sha256: FIXTURE_SHA256,
+        filename: "fixture.txt",
+        download_bytes: 12,
+        expanded_bytes: None,
+        candidates: "1",
+        license: "test",
+    };
+
+    struct Sandbox {
+        root: tempfile::TempDir,
+        context: TaskContext,
+    }
+
+    impl Sandbox {
+        /// A data directory and a stand-in `curl` whose behaviour is read
+        /// from `state/curl.mode`.
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let tools = root.path().join("tools");
+            let state = root.path().join("state");
+            fs::create_dir_all(&tools).unwrap();
+            fs::create_dir_all(&state).unwrap();
+            let curl = tools.join("curl");
+            fs::write(
+                &curl,
+                format!(
+                    "#!/bin/sh\nstate='{}'\nprintf '%s\\n' \"$*\" >> \"$state/curl.calls\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in --output) out=$2; shift ;; esac\n  shift\ndone\ncase \"$(cat \"$state/curl.mode\" 2>/dev/null || echo ok)\" in\n  ok) printf 'wifistriker\\n' > \"$out\" ;;\n  no-resume)\n    if [ -s \"$out\" ]; then echo 'curl: (33) HTTP server does not seem to support byte ranges. Cannot resume.' >&2; exit 33; fi\n    printf 'wifistriker\\n' > \"$out\" ;;\n  corrupt) printf 'tampered\\n' > \"$out\" ;;\n  slow) printf 'wifi' > \"$out\"; exec sleep 30 ;;\n  offline) echo 'curl: (6) Could not resolve host' >&2; exit 6 ;;\n  stalled) printf 'str' >> \"$out\"; echo 'curl: (28) Operation too slow. Less than 1024 bytes/sec transferred the last 60 seconds' >&2; exit 28 ;;\n  bad-range)\n    if [ -s \"$out\" ]; then echo 'curl: (22) The requested URL returned error: 416' >&2; exit 22; fi\n    printf 'wifistriker\\n' > \"$out\" ;;\nesac\n",
+                    state.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+            let store = EngagementStore::new(Some(root.path().join("data"))).unwrap();
+            let context = TaskContext {
+                system: System::stub(PathBuf::from("/nonexistent/helper"), tools),
+                store,
+                cancel: CancelToken::new(),
+                progress: Progress::default(),
+                monitor: MonitorState::default(),
+                logs: Vec::new(),
+            };
+            Self { root, context }
+        }
+
+        fn mode(&self, mode: &str) {
+            fs::write(self.root.path().join("state/curl.mode"), mode).unwrap();
+        }
+
+        fn curl_calls(&self) -> usize {
+            fs::read_to_string(self.root.path().join("state/curl.calls"))
+                .map(|calls| calls.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn partial(&self) -> PathBuf {
+            let directory = self.context.store.wordlists_dir();
+            fs::create_dir_all(&directory).unwrap();
+            directory.join(".fixture.txt.part")
+        }
+    }
 
     #[test]
     fn catalog_has_five_unique_pinned_entries() {
@@ -246,12 +423,147 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("fixture.txt");
         fs::write(&path, b"wifistriker\n").unwrap();
-        assert!(
-            verify_sha256(
-                &path,
-                "4bb97e06abac2c82df8e7d41fe50d675f18d1f24fe98147cf68fdb6c1b701e33"
-            )
-            .unwrap()
+        assert!(verify_sha256(&path, FIXTURE_SHA256).unwrap());
+        assert!(!verify_sha256(&path, &"0".repeat(64)).unwrap());
+    }
+
+    #[test]
+    fn downloads_verifies_and_keeps_the_file_private() {
+        let mut sandbox = Sandbox::new();
+        let path = download_wordlist(&mut sandbox.context, FIXTURE).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"wifistriker\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
+        assert!(!sandbox.partial().exists());
+        let calls = fs::read_to_string(sandbox.root.path().join("state/curl.calls")).unwrap();
+        assert!(calls.contains("--proto =https --proto-redir =https --tlsv1.2"));
+        assert!(calls.contains("--speed-limit 1024 --speed-time 60"));
+
+        // A verified copy is reused without another download.
+        download_wordlist(&mut sandbox.context, FIXTURE).unwrap();
+        assert_eq!(sandbox.curl_calls(), 1);
+    }
+
+    #[test]
+    fn a_complete_leftover_download_is_verified_instead_of_resumed() {
+        let mut sandbox = Sandbox::new();
+        fs::write(sandbox.partial(), b"wifistriker\n").unwrap();
+        let path = download_wordlist(&mut sandbox.context, FIXTURE).unwrap();
+        assert!(path.is_file());
+        assert_eq!(sandbox.curl_calls(), 0);
+    }
+
+    #[test]
+    fn a_corrupt_leftover_download_is_replaced() {
+        let mut sandbox = Sandbox::new();
+        fs::write(sandbox.partial(), b"tampered-and-longer\n").unwrap();
+        let path = download_wordlist(&mut sandbox.context, FIXTURE).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"wifistriker\n");
+        assert_eq!(sandbox.curl_calls(), 1);
+    }
+
+    #[test]
+    fn a_refused_resume_starts_the_download_over() {
+        let mut sandbox = Sandbox::new();
+        sandbox.mode("no-resume");
+        fs::write(sandbox.partial(), b"wifi").unwrap();
+        let path = download_wordlist(&mut sandbox.context, FIXTURE).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"wifistriker\n");
+        assert_eq!(sandbox.curl_calls(), 2);
+        assert!(
+            sandbox
+                .context
+                .logs
+                .iter()
+                .any(|line| line.contains("starting over"))
+        );
+    }
+
+    #[test]
+    fn a_range_the_server_cannot_serve_starts_the_download_over() {
+        let mut sandbox = Sandbox::new();
+        sandbox.mode("bad-range");
+        fs::write(sandbox.partial(), b"wifi").unwrap();
+        let path = download_wordlist(&mut sandbox.context, FIXTURE).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"wifistriker\n");
+        assert_eq!(sandbox.curl_calls(), 2);
+    }
+
+    #[test]
+    fn a_network_failure_while_resuming_keeps_what_was_received() {
+        for mode in ["offline", "stalled"] {
+            let mut sandbox = Sandbox::new();
+            sandbox.mode(mode);
+            fs::write(sandbox.partial(), b"wifi").unwrap();
+            let error = download_wordlist(&mut sandbox.context, FIXTURE).unwrap_err();
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("failed to download Fixture"),
+                "{mode}: {text}"
+            );
+            // One attempt, and the earlier bytes are still there to resume.
+            assert_eq!(sandbox.curl_calls(), 1, "{mode}");
+            let kept = fs::read(sandbox.partial()).unwrap();
+            assert!(kept.starts_with(b"wifi"), "{mode}: {kept:?}");
+            assert!(
+                sandbox
+                    .context
+                    .logs
+                    .iter()
+                    .any(|line| line.contains("the partial file is kept")),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_download_that_fails_verification_is_discarded() {
+        let mut sandbox = Sandbox::new();
+        sandbox.mode("corrupt");
+        let error = download_wordlist(&mut sandbox.context, FIXTURE).unwrap_err();
+        assert!(error.to_string().contains("SHA-256 verification failed"));
+        assert!(!sandbox.partial().exists());
+        assert!(!FIXTURE.local_path(&sandbox.context.store).exists());
+    }
+
+    #[test]
+    fn a_failed_download_reports_the_reason() {
+        let mut sandbox = Sandbox::new();
+        sandbox.mode("offline");
+        let error = download_wordlist(&mut sandbox.context, FIXTURE).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("failed to download Fixture"), "{text}");
+        assert!(text.contains("Could not resolve host"), "{text}");
+        assert_eq!(sandbox.curl_calls(), 1);
+    }
+
+    #[test]
+    fn stopping_a_download_keeps_the_partial_file() {
+        let mut sandbox = Sandbox::new();
+        sandbox.mode("slow");
+        let cancel = sandbox.context.cancel.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let error = download_wordlist(&mut sandbox.context, FIXTURE).unwrap_err();
+        stopper.join().unwrap();
+        assert!(error.is::<Stopped>());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(fs::read(sandbox.partial()).unwrap(), b"wifi");
+    }
+
+    #[test]
+    fn writes_the_attribution_file() {
+        let sandbox = Sandbox::new();
+        write_catalog_attribution(&sandbox.context.store).unwrap();
+        let sources =
+            fs::read_to_string(sandbox.context.store.wordlists_dir().join("SOURCES.txt")).unwrap();
+        for spec in TOP_WORDLISTS {
+            assert!(sources.contains(spec.sha256));
+        }
     }
 }

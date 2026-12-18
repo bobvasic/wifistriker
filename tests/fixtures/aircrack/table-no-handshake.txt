@@ -1,0 +1,18 @@
+Reading packets, please wait...
+Opening nohs.cap
+[0KRead 117 packets.
+
+   #  BSSID              ESSID                     Encryption
+
+   1  00:0B:86:C2:A4:85  linksys                   Unknown
+
+Choosing first network as target.
+
+Reading packets, please wait...
+Opening nohs.cap
+[0KRead 117 packets.
+
+1 potential targets
+
+Please specify a dictionary (option -w).
+

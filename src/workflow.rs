@@ -1,11 +1,12 @@
-use crate::command::{
-    binary, format_command, privileged_helper, run_owned, run_privileged, run_privileged_helper,
-    run_privileged_script, shell_quote,
+use crate::command::{CancelToken, HELPER_ADAPTER_IN_USE, Invocation, RunOutput, Stopped, System};
+use crate::model::{
+    AccessPoint, AuditOutcome, AuditResult, CaptureValidation, Engagement, HandshakeEvidence,
+    WirelessInterface,
 };
-use crate::model::{AccessPoint, AuditResult, CaptureValidation, Engagement, WirelessInterface};
 use crate::parser::{
-    parse_active_wifi_connections, parse_aircrack_output, parse_airodump_csv, parse_default_routes,
-    parse_iw_dev, sanitize_aircrack_output, validate_bssid,
+    count_airodump_stations, handshake_evidence, last_aircrack_progress,
+    parse_active_wifi_connections, parse_aircrack_audit, parse_airodump_csv, parse_default_routes,
+    parse_iw_dev, strip_terminal_control, validate_bssid,
 };
 use crate::store::EngagementStore;
 use anyhow::{Context, Result, bail};
@@ -15,9 +16,106 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use zeroize::Zeroize;
+
+/// Read-only queries (`ip`, `iw`, `nmcli`, `aircrack-ng --help`).
+const QUERY_LIMIT: Duration = Duration::from_secs(20);
+/// Switching an adapter is quick; the allowance covers a pkexec prompt.
+const MONITOR_LIMIT: Duration = Duration::from_secs(120);
+/// After its input closes the helper stops airodump-ng (escalating after 15
+/// seconds) and starts copying the recording into the workspace. A copy that
+/// is still advancing when this time is up is waited for.
+const SESSION_STOP_GRACE: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(60)
+};
+/// The helper times the session itself; this only catches a helper that hangs.
+const SESSION_MARGIN: Duration = Duration::from_secs(120);
+/// How often the workspace is checked for the recording arriving in it.
+const DELIVERY_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(1)
+};
+const VALIDATION_LIMIT: Duration = Duration::from_secs(180);
+const LIVE_CHECK_LIMIT: Duration = Duration::from_secs(30);
+const LIVE_REFRESH: Duration = Duration::from_secs(2);
+/// How soon a running capture is first inspected for a handshake, and the
+/// shortest pause between inspections after that.
+const FIRST_HANDSHAKE_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(4)
+};
+const HANDSHAKE_CHECK_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a running task wants the interface to show. The task writes it; the
+/// interface only reads it, so drawing never touches the disk.
+#[derive(Clone, Debug, Default)]
+pub struct Progress(Arc<Mutex<ProgressState>>);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProgressState {
+    pub note: String,
+    /// The completed share of the work, when the task itself knows it.
+    pub ratio: Option<f64>,
+}
+
+impl Progress {
+    pub fn set(&self, note: impl Into<String>) {
+        lock(&self.0).note = note.into();
+    }
+
+    pub fn set_ratio(&self, ratio: Option<f64>) {
+        lock(&self.0).ratio = ratio.map(|value| value.clamp(0.0, 1.0));
+    }
+
+    pub fn snapshot(&self) -> ProgressState {
+        lock(&self.0).clone()
+    }
+}
+
+/// The adapter this session has switched to monitor mode. It is shared with
+/// background tasks so that leaving the program restores the adapter no
+/// matter which step was running.
+#[derive(Clone, Debug, Default)]
+pub struct MonitorState(Arc<Mutex<Option<String>>>);
+
+impl MonitorState {
+    pub fn get(&self) -> Option<String> {
+        lock(&self.0).clone()
+    }
+
+    pub fn set(&self, interface: Option<String>) {
+        *lock(&self.0) = interface;
+    }
+}
+
+/// Everything a background task needs besides the engagement itself.
+#[derive(Debug)]
+pub struct TaskContext {
+    pub system: System,
+    pub store: EngagementStore,
+    pub cancel: CancelToken,
+    pub progress: Progress,
+    pub monitor: MonitorState,
+    /// Lines for the activity log. They are kept when the task fails.
+    pub logs: Vec<String>,
+}
 
 struct RemoveOnDrop(Option<PathBuf>);
 
@@ -29,403 +127,403 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-#[derive(Debug)]
-pub struct WorkflowOutput<T> {
-    pub value: T,
-    pub logs: Vec<String>,
+fn run_logged(context: &mut TaskContext, invocation: &Invocation) -> Result<RunOutput> {
+    context.logs.push(format!("$ {}", invocation.display()));
+    invocation.run(&context.cancel)
 }
 
-pub fn inventory() -> Result<WorkflowOutput<Vec<WirelessInterface>>> {
-    let ip = binary("ip")?;
-    let iw = binary("iw")?;
-    let nmcli = binary("nmcli")?;
-    let routes = run_owned(
-        ip.clone(),
-        vec!["route".into(), "show".into(), "default".into()],
-        &[0],
+/// Runs a short helper action. It is not interruptible: an adapter must not
+/// be left halfway between two modes.
+fn run_helper(context: &mut TaskContext, arguments: &[&str]) -> Result<RunOutput> {
+    let invocation = context.system.helper(arguments)?.time_limit(MONITOR_LIMIT);
+    context.logs.push(format!("$ {}", invocation.display()));
+    invocation
+        .run(&CancelToken::new())
+        .map_err(|error| context.system.explain_helper_failure(error))
+}
+
+pub fn inventory(context: &mut TaskContext) -> Result<Vec<WirelessInterface>> {
+    let ip = context.system.tool("ip")?;
+    let iw = context.system.tool("iw")?;
+    let nmcli = context.system.tool("nmcli")?;
+    let routes = run_logged(
+        context,
+        &Invocation::new(ip)
+            .args(["route", "show", "default"])
+            .time_limit(QUERY_LIMIT),
     )?;
-    let devices = run_owned(iw.clone(), vec!["dev".into()], &[0])?;
-    let connections = run_owned(
-        nmcli.clone(),
-        vec![
-            "-t".into(),
-            "-f".into(),
-            "DEVICE,TYPE,STATE".into(),
-            "device".into(),
-            "status".into(),
-        ],
-        &[0],
+    let devices = run_logged(
+        context,
+        &Invocation::new(iw).arg("dev").time_limit(QUERY_LIMIT),
     )?;
-    Ok(WorkflowOutput {
-        value: parse_iw_dev(
-            &devices.stdout,
-            &parse_default_routes(&routes.stdout),
-            &parse_active_wifi_connections(&connections.stdout),
-        ),
-        logs: vec![
-            format!("$ {} route show default", ip.display()),
-            format!("$ {} dev", iw.display()),
-            format!(
-                "$ {} -t -f DEVICE,TYPE,STATE device status",
-                nmcli.display()
-            ),
-        ],
-    })
+    let connections = run_logged(
+        context,
+        &Invocation::new(nmcli)
+            .args(["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"])
+            .time_limit(QUERY_LIMIT),
+    )?;
+    Ok(parse_iw_dev(
+        &devices.stdout,
+        &parse_default_routes(&routes.stdout),
+        &parse_active_wifi_connections(&connections.stdout),
+    ))
 }
 
-fn privileged_display(args: &[String]) -> String {
-    if std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status.lines().find_map(|line| {
-                let rest = line.strip_prefix("Uid:")?;
-                rest.split_whitespace().next().map(|uid| uid == "0")
-            })
-        })
-        .unwrap_or(false)
-    {
-        return format_command(
-            OsStr::new("sh"),
-            [
-                OsStr::new("-c"),
-                OsStr::new(&format_command(
-                    OsStr::new(&args[0]),
-                    args[1..].iter().map(OsStr::new),
-                )),
-            ],
-        );
-    }
-    // Keep logs explicit without depending on runtime sudo cache state.
-    format!(
-        "# privileged: {}",
-        format_command(OsStr::new(&args[0]), args[1..].iter().map(OsStr::new))
-    )
-}
-
-fn run_privileged_logged(
-    logs: &mut Vec<String>,
-    args: Vec<String>,
-    accepted: &[i32],
-) -> Result<()> {
-    logs.push(format!("$ {}", privileged_display(&args)));
-    run_privileged(args, accepted)?;
-    Ok(())
-}
-
-fn run_privileged_batch(
-    logs: &mut Vec<String>,
-    commands: Vec<Vec<String>>,
-    accepted: &[i32],
-) -> Result<()> {
-    if commands.is_empty() {
-        return Ok(());
-    }
-    for command in &commands {
-        logs.push(format!("$ {}", privileged_display(command)));
-    }
-    let script = commands
-        .iter()
-        .map(|command| {
-            command
-                .iter()
-                .map(|arg| shell_quote(arg))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join(" && ");
-    run_privileged_script(&script, accepted).map(|_| ())
-}
-
-fn run_privileged_best_effort_batch(
-    logs: &mut Vec<String>,
-    commands: Vec<Vec<String>>,
-) -> Result<()> {
-    if commands.is_empty() {
-        return Ok(());
-    }
-    for command in &commands {
-        logs.push(format!("$ {}", privileged_display(command)));
-    }
-    let operations = commands
-        .iter()
-        .map(|command| {
-            format!(
-                "{} || status=1",
-                command
-                    .iter()
-                    .map(|arg| shell_quote(arg))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let script = format!("status=0; {operations}; exit \"$status\"");
-    run_privileged_script(&script, &[0]).map(|_| ())
-}
-
-fn rfkill_unblock_commands(interface: &str) -> Result<Vec<Vec<String>>> {
-    let directory = Path::new("/sys/class/net").join(interface).join("phy80211");
-    let Ok(entries) = fs::read_dir(directory) else {
-        return Ok(Vec::new());
-    };
-    let mut commands = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with("rfkill") {
-            continue;
-        }
-        let path = entry.path();
-        if fs::read_to_string(path.join("hard"))?.trim() == "1" {
-            bail!(
-                "{interface} is hardware-blocked; enable the physical Wi-Fi switch before scanning"
-            );
-        }
-        if fs::read_to_string(path.join("soft"))?.trim() == "1" {
-            let index = fs::read_to_string(path.join("index"))?.trim().to_owned();
-            commands.push(vec![
-                binary("rfkill")?.display().to_string(),
-                "unblock".into(),
-                index,
-            ]);
-        }
-    }
-    Ok(commands)
-}
-
-pub fn enable_monitor_mode(
-    engagement: &mut Engagement,
-    store: &EngagementStore,
-) -> Result<WorkflowOutput<()>> {
+/// Makes sure the selected adapter is in monitor mode, switching it if
+/// needed. The helper refuses an adapter that carries a live connection.
+pub fn ensure_monitor_mode(context: &mut TaskContext, engagement: &mut Engagement) -> Result<()> {
     let interface = engagement
         .interface
         .clone()
         .context("select a wireless interface first")?;
-    let ip = binary("ip")?.display().to_string();
-    let iw = binary("iw")?.display().to_string();
-    let nmcli = binary("nmcli")?.display().to_string();
-    let mut logs = Vec::new();
-    let current_inventory = inventory()?;
-    logs.extend(current_inventory.logs);
-    let current_interface = current_inventory
-        .value
-        .iter()
+    let current = inventory(context)?
+        .into_iter()
         .find(|candidate| candidate.name == interface)
-        .context("selected wireless interface is no longer present")?;
-    if current_interface.is_default_route || current_interface.is_active_connection {
-        bail!(
-            "{} is now carrying live connectivity; monitor-mode transition refused",
-            interface
-        );
+        .context("the selected wireless interface is no longer present")?;
+    if current.mode == "monitor" && context.monitor.get().as_deref() == Some(interface.as_str()) {
+        return Ok(());
     }
-    let transition = (|| {
-        if privileged_helper().is_some() {
-            logs.push(format!(
-                "$ # scoped helper: monitor-start {}",
-                shell_quote(&interface)
-            ));
-            run_privileged_helper(vec!["monitor-start".into(), interface.clone()], &[0])?;
-        } else {
-            let mut commands = vec![vec![
-                nmcli,
-                "device".into(),
-                "set".into(),
-                interface.clone(),
-                "managed".into(),
-                "no".into(),
-            ]];
-            commands.extend(rfkill_unblock_commands(&interface)?);
-            commands.extend([
-                vec![
-                    ip.clone(),
-                    "link".into(),
-                    "set".into(),
-                    interface.clone(),
-                    "down".into(),
-                ],
-                vec![
-                    iw,
-                    "dev".into(),
-                    interface.clone(),
-                    "set".into(),
-                    "type".into(),
-                    "monitor".into(),
-                ],
-                vec![
-                    ip,
-                    "link".into(),
-                    "set".into(),
-                    interface.clone(),
-                    "up".into(),
-                ],
-            ]);
-            run_privileged_batch(&mut logs, commands, &[0])?;
-        }
+    if current.is_default_route || current.is_active_connection {
+        bail!("{interface} is now carrying live connectivity; monitor-mode transition refused");
+    }
 
-        let verified = inventory()?
-            .value
+    // From here on the adapter may be left partly switched, so leaving the
+    // program has to restore it.
+    context.monitor.set(Some(interface.clone()));
+    context
+        .progress
+        .set(format!("Switching {interface} to monitor mode."));
+    let transition = (|| -> Result<()> {
+        run_helper(context, &["monitor-start", &interface])?;
+        let verified = inventory(context)?
             .into_iter()
             .find(|candidate| candidate.name == interface)
-            .context("wireless interface disappeared during monitor-mode transition")?;
+            .context("the wireless interface disappeared during the monitor-mode transition")?;
         if verified.mode != "monitor" {
             bail!(
                 "monitor-mode verification failed for {interface}: interface type is {}",
                 verified.mode
             );
         }
-        Ok::<(), anyhow::Error>(())
+        Ok(())
     })();
     if let Err(error) = transition {
-        let _ = restore_interface(engagement, store);
-        return Err(error.context("monitor-mode transition failed; restoration was attempted"));
+        return Err(error.context(match restore_interface(context, &interface) {
+            Ok(Restoration::Restored) => "monitor-mode transition failed; the adapter was restored",
+            Ok(Restoration::InUse) => {
+                "monitor-mode transition failed; the adapter is in normal use and was left as it is"
+            }
+            Err(_) => "monitor-mode transition failed and the adapter could not be restored",
+        }));
     }
     engagement.add_event("monitor_mode_enabled", &interface);
-    store.save(engagement)?;
-    Ok(WorkflowOutput { value: (), logs })
+    context.store.save(engagement)?;
+    Ok(())
 }
 
-pub fn restore_interface(
-    engagement: &mut Engagement,
-    store: &EngagementStore,
-) -> Result<WorkflowOutput<()>> {
-    let interface = engagement
-        .interface
-        .clone()
-        .context("no selected interface to restore")?;
-    if privileged_helper().is_some() {
-        let mut logs = vec![format!(
-            "$ # scoped helper: monitor-stop {}",
-            shell_quote(&interface)
-        )];
-        run_privileged_helper(vec!["monitor-stop".into(), interface.clone()], &[0])?;
-        engagement.add_event("interface_restore", "completed");
-        store.save(engagement)?;
-        logs.push(format!("Restored {interface} to managed mode."));
-        return Ok(WorkflowOutput { value: (), logs });
-    }
+/// How a request to hand an adapter back ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restoration {
+    /// The adapter was returned to managed mode and to NetworkManager.
+    Restored,
+    /// The adapter had already left monitor mode and carries a connection.
+    /// Nothing was changed, and nothing is left for this session to undo.
+    InUse,
+}
 
-    let mut commands = rfkill_unblock_commands(&interface)?;
-    commands.extend([
-        vec![
-            binary("ip")?.display().to_string(),
-            "link".into(),
-            "set".into(),
-            interface.clone(),
-            "down".into(),
-        ],
-        vec![
-            binary("iw")?.display().to_string(),
-            "dev".into(),
-            interface.clone(),
-            "set".into(),
-            "type".into(),
-            "managed".into(),
-        ],
-        vec![
-            binary("ip")?.display().to_string(),
-            "link".into(),
-            "set".into(),
-            interface.clone(),
-            "up".into(),
-        ],
-        vec![
-            binary("nmcli")?.display().to_string(),
-            "device".into(),
-            "set".into(),
-            interface,
-            "managed".into(),
-            "yes".into(),
-        ],
-    ]);
-    let mut logs = Vec::new();
-    let restore = run_privileged_best_effort_batch(&mut logs, commands);
-    engagement.add_event(
-        "interface_restore",
-        if restore.is_ok() {
-            "completed".to_owned()
-        } else {
-            "completed with one or more errors".to_owned()
-        },
-    );
-    store.save(engagement)?;
-    restore?;
-    Ok(WorkflowOutput { value: (), logs })
+/// Returns `interface` to managed mode and to NetworkManager. The helper
+/// refuses an adapter that is not in monitor mode and carries a connection;
+/// such an adapter needs no restoring, so the session stops tracking it.
+pub fn restore_interface(context: &mut TaskContext, interface: &str) -> Result<Restoration> {
+    let restoration = match run_helper(context, &["monitor-stop", interface]) {
+        Ok(_) => Restoration::Restored,
+        Err(error) if format!("{error:#}").contains(HELPER_ADAPTER_IN_USE) => Restoration::InUse,
+        Err(error) => return Err(error),
+    };
+    if context.monitor.get().as_deref() == Some(interface) {
+        context.monitor.set(None);
+    }
+    context.logs.push(match restoration {
+        Restoration::Restored => format!("Restored {interface} to managed mode."),
+        Restoration::InUse => format!(
+            "{interface} is no longer in monitor mode and carries a connection; nothing to restore."
+        ),
+    });
+    Ok(restoration)
+}
+
+/// Files of the running session that the helper has made readable.
+#[derive(Debug, Default)]
+struct LiveFiles {
+    csv: Option<PathBuf>,
+    capture: Option<PathBuf>,
+}
+
+impl LiveFiles {
+    fn read(stdout: &str) -> Self {
+        let mut files = Self::default();
+        for path in stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("live "))
+            .map(PathBuf::from)
+        {
+            match path.extension().and_then(OsStr::to_str) {
+                Some("csv") => files.csv = Some(path),
+                Some("cap") => files.capture = Some(path),
+                _ => {}
+            }
+        }
+        files
+    }
+}
+
+#[derive(Debug)]
+struct SessionSummary {
+    elapsed: Duration,
+    stopped_by_operator: bool,
+    stopped_by_task: bool,
+}
+
+/// The combined size of the files in the workspace that carry `prefix`.
+fn delivered_bytes(prefix: &Path) -> u64 {
+    let (Some(directory), Some(name)) =
+        (prefix.parent(), prefix.file_name().and_then(OsStr::to_str))
+    else {
+        return 0;
+    };
+    fs::read_dir(directory).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(name))
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|data| data.len())
+            .sum()
+    })
+}
+
+/// Runs a helper recording session (scan or capture) that names its files
+/// after `prefix`. `watch` is called about every two seconds with the live
+/// files; it returns `true` to end the session early. The recording is kept
+/// however the session ends.
+fn run_session(
+    context: &mut TaskContext,
+    arguments: &[&str],
+    duration: u64,
+    prefix: &Path,
+    watch: &mut dyn FnMut(&LiveFiles, Duration) -> bool,
+) -> Result<SessionSummary> {
+    let invocation = context
+        .system
+        .helper(arguments)?
+        .stop_by_closing_stdin(SESSION_STOP_GRACE)
+        .time_limit(Duration::from_secs(duration) + SESSION_MARGIN);
+    context.logs.push(format!("$ {}", invocation.display()));
+    let operator = context.cancel.clone();
+    let progress = context.progress.clone();
+    let session = CancelToken::new();
+    let started = Instant::now();
+    let mut last_watch: Option<Instant> = None;
+    let mut stopped_by_task = false;
+    let mut delivered = 0_u64;
+    let mut last_delivery_check: Option<Instant> = None;
+    let output = invocation
+        .run_observed(&session, &mut |live| {
+            // When the session ends, the helper copies the recording into
+            // the workspace. A large one takes a while: as long as it keeps
+            // arriving, the helper is at work, neither late nor stuck.
+            if last_delivery_check.is_none_or(|at| at.elapsed() >= DELIVERY_CHECK) {
+                last_delivery_check = Some(Instant::now());
+                let arrived = delivered_bytes(prefix);
+                if arrived != delivered {
+                    delivered = arrived;
+                    live.report_progress();
+                    progress.set(format!(
+                        "Saving the recording: {} copied",
+                        format_bytes(arrived)
+                    ));
+                }
+            }
+            if operator.is_cancelled() {
+                session.cancel();
+                return;
+            }
+            // Once the recording is being handed over there is nothing new
+            // to look at, and the note above says what is going on.
+            if delivered > 0
+                || session.is_cancelled()
+                || last_watch.is_some_and(|at| at.elapsed() < LIVE_REFRESH)
+            {
+                return;
+            }
+            last_watch = Some(Instant::now());
+            if watch(&LiveFiles::read(&live.stdout()), started.elapsed()) {
+                stopped_by_task = true;
+                session.cancel();
+            }
+        })
+        .map_err(|error| context.system.explain_helper_failure(error))?;
+    // Without an exit status the helper was killed, not finished.
+    if output.timed_out || output.status.is_none() {
+        bail!(
+            "the privileged helper did not end the session on time; the recording may be incomplete"
+        );
+    }
+    Ok(SessionSummary {
+        elapsed: output.elapsed,
+        stopped_by_operator: operator.is_cancelled(),
+        stopped_by_task,
+    })
+}
+
+/// A file-name prefix in `workspace` that no existing file starts with.
+fn unique_prefix(workspace: &Path, kind: &str) -> PathBuf {
+    let base = format!("{kind}-{}", Utc::now().format("%Y%m%dT%H%M%SZ"));
+    let taken = |name: &str| {
+        fs::read_dir(workspace).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(name))
+        })
+    };
+    let mut name = base.clone();
+    let mut attempt = 2;
+    while taken(&name) {
+        name = format!("{base}-{attempt}");
+        attempt += 1;
+    }
+    workspace.join(name)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value >= KIB * KIB {
+        format!("{:.1} MiB", value / (KIB * KIB))
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[derive(Debug)]
+pub struct ScanSummary {
+    pub access_points: Vec<AccessPoint>,
+    pub stopped_early: bool,
 }
 
 pub fn passive_scan(
+    context: &mut TaskContext,
     engagement: &mut Engagement,
-    store: &EngagementStore,
     duration_seconds: u64,
-) -> Result<WorkflowOutput<Vec<AccessPoint>>> {
+) -> Result<ScanSummary> {
     let interface = engagement
         .interface
         .clone()
         .context("select an interface first")?;
     let duration = duration_seconds.clamp(15, 900);
-    let prefix = engagement
-        .workspace
-        .join(format!("scan-{}", Utc::now().format("%Y%m%dT%H%M%SZ")));
-    let mut logs = Vec::new();
-    if privileged_helper().is_some() {
-        logs.push(format!(
-            "$ # scoped helper: scan {} {} {}",
-            shell_quote(&interface),
-            duration,
-            shell_quote(&prefix.display().to_string())
-        ));
-        run_privileged_helper(
-            vec![
-                "scan".into(),
-                interface,
-                duration.to_string(),
-                prefix.display().to_string(),
-            ],
-            &[0, 124, 130],
-        )?;
-    } else {
-        let args = vec![
-            binary("timeout")?.display().to_string(),
-            "--signal=INT".into(),
-            duration.to_string(),
-            binary("airodump-ng")?.display().to_string(),
-            "--band".into(),
-            "abg".into(),
-            "--write-interval".into(),
-            "1".into(),
-            "--write".into(),
-            prefix.display().to_string(),
-            "--output-format".into(),
-            "csv".into(),
-            interface,
-        ];
-        run_privileged_logged(&mut logs, args, &[0, 124, 130])?;
-    }
-    let csv = matching_files(&engagement.workspace, prefix.file_name().unwrap(), ".csv")?
-        .pop()
-        .context("discovery completed without an airodump CSV file")?;
-    let access_points = parse_airodump_csv(&fs::read_to_string(csv)?);
+    let prefix = unique_prefix(&engagement.workspace, "scan");
+    let prefix_text = prefix.display().to_string();
+    let progress = context.progress.clone();
+    progress.set("Listening on all bands; no frames are transmitted.");
+    let session = run_session(
+        context,
+        &["scan", &interface, &duration.to_string(), &prefix_text],
+        duration,
+        &prefix,
+        &mut |live, _| {
+            if let Some(csv) = &live.csv
+                && let Ok(data) = fs::read(csv)
+            {
+                progress.set(format!(
+                    "{} network(s) seen so far · scan data {}",
+                    parse_airodump_csv(&data).len(),
+                    format_bytes(data.len() as u64)
+                ));
+            }
+            false
+        },
+    )?;
+    let Some(csv) = matching_files(&engagement.workspace, &prefix, ".csv")?.pop() else {
+        if session.stopped_by_operator {
+            // Stopped before airodump-ng had written anything.
+            context
+                .logs
+                .push("Discovery was stopped before anything was recorded.".to_owned());
+            return Err(Stopped.into());
+        }
+        bail!("discovery completed without an airodump CSV file");
+    };
+    let access_points = parse_airodump_csv(&fs::read(&csv)?);
     engagement.scan_prefix = Some(prefix);
     engagement.add_event(
         "passive_discovery",
-        format!("{duration}s; {} APs", access_points.len()),
+        format!(
+            "{}s{}; {} APs",
+            session.elapsed.as_secs(),
+            if session.stopped_by_operator {
+                " (stopped early by the operator)"
+            } else {
+                ""
+            },
+            access_points.len()
+        ),
     );
-    store.save(engagement)?;
-    logs.push(format!(
-        "Passive discovery found {} AP(s).",
-        access_points.len()
+    context.store.save(engagement)?;
+    context.logs.push(format!(
+        "Passive discovery found {} AP(s){}.",
+        access_points.len(),
+        if session.stopped_by_operator {
+            " before it was stopped"
+        } else {
+            ""
+        }
     ));
-    Ok(WorkflowOutput {
-        value: access_points,
-        logs,
+    Ok(ScanSummary {
+        access_points,
+        stopped_early: session.stopped_by_operator,
     })
 }
 
+/// Asks aircrack-ng what `capture` holds for `bssid`, without a dictionary.
+fn inspect_capture(
+    system: &System,
+    cancel: &CancelToken,
+    capture: &Path,
+    bssid: &str,
+    limit: Duration,
+) -> Result<(HandshakeEvidence, String)> {
+    let aircrack = system.tool("aircrack-ng")?;
+    let invocation = Invocation::new(aircrack)
+        .arg(capture)
+        .accept_any()
+        .time_limit(limit);
+    let output = invocation.run_observed(cancel, &mut |_| {})?;
+    if output.cancelled {
+        return Err(Stopped.into());
+    }
+    let evidence = if output.timed_out {
+        HandshakeEvidence::Inconclusive
+    } else {
+        handshake_evidence(&output.combined(), bssid)
+    };
+    Ok((evidence, invocation.display()))
+}
+
+#[derive(Debug)]
+pub struct CaptureSummary {
+    pub captures: Vec<PathBuf>,
+    /// `None` when the saved capture could not be inspected.
+    pub validation: Option<CaptureValidation>,
+    pub stopped_by_operator: bool,
+    pub stopped_on_handshake: bool,
+}
+
 pub fn capture_handshake(
+    context: &mut TaskContext,
     engagement: &mut Engagement,
-    store: &EngagementStore,
     duration_seconds: u64,
-) -> Result<WorkflowOutput<Vec<PathBuf>>> {
+) -> Result<CaptureSummary> {
     let interface = engagement
         .interface
         .clone()
@@ -440,95 +538,142 @@ pub fn capture_handshake(
         .target_channel
         .context("target channel is missing")?;
     let duration = duration_seconds.clamp(30, 7200);
-    let prefix = engagement
-        .workspace
-        .join(format!("capture-{}", Utc::now().format("%Y%m%dT%H%M%SZ")));
-    let mut logs = Vec::new();
-    if privileged_helper().is_some() {
-        logs.push(format!(
-            "$ # scoped helper: capture {} {} {} {} {}",
-            shell_quote(&interface),
-            duration,
-            bssid,
-            channel,
-            shell_quote(&prefix.display().to_string())
-        ));
-        run_privileged_helper(
-            vec![
-                "capture".into(),
-                interface,
-                duration.to_string(),
-                bssid.clone(),
-                channel.to_string(),
-                prefix.display().to_string(),
-            ],
-            &[0, 124, 130],
-        )?;
-    } else {
-        let args = vec![
-            binary("timeout")?.display().to_string(),
-            "--signal=INT".into(),
-            duration.to_string(),
-            binary("airodump-ng")?.display().to_string(),
-            "--bssid".into(),
-            bssid.clone(),
-            "--channel".into(),
-            channel.to_string(),
-            "--write-interval".into(),
-            "1".into(),
-            "--write".into(),
-            prefix.display().to_string(),
-            "--output-format".into(),
-            "pcap,csv".into(),
-            interface,
-        ];
-        run_privileged_logged(&mut logs, args, &[0, 124, 130])?;
-    }
-    let captures = matching_files(&engagement.workspace, prefix.file_name().unwrap(), ".cap")?;
-    if captures.is_empty() {
-        bail!("capture completed without a .cap file");
-    }
-    let latest = captures
-        .last()
-        .context("capture list was unexpectedly empty")?;
-    let metadata = fs::metadata(latest)?;
-    let size = metadata.len();
-    let hash = sha256_file(latest)?;
+    let prefix = unique_prefix(&engagement.workspace, "capture");
+    let prefix_text = prefix.display().to_string();
 
+    let progress = context.progress.clone();
+    let system = context.system.clone();
+    let operator = context.cancel.clone();
+    progress.set("Waiting for the first frames from the target.");
+    let mut next_check = FIRST_HANDSHAKE_CHECK;
+    let mut checked_size = 0_u64;
+    let mut checks = 0_u32;
+    let session = run_session(
+        context,
+        &[
+            "capture",
+            &interface,
+            &duration.to_string(),
+            &bssid,
+            &channel.to_string(),
+            &prefix_text,
+        ],
+        duration,
+        &prefix,
+        &mut |live, elapsed| {
+            let Some(capture) = &live.capture else {
+                return false;
+            };
+            let size = fs::metadata(capture).map(|data| data.len()).unwrap_or(0);
+            let stations = live
+                .csv
+                .as_ref()
+                .and_then(|csv| fs::read(csv).ok())
+                .map(|data| count_airodump_stations(&data))
+                .unwrap_or(0);
+            let mut note = format!(
+                "capture {} · {stations} client(s) seen · handshake not seen yet",
+                format_bytes(size)
+            );
+            // Inspect the growing capture so the session can end as soon as
+            // it holds what the audit needs.
+            if elapsed >= next_check && size != checked_size {
+                checked_size = size;
+                checks += 1;
+                let check_started = Instant::now();
+                let found = matches!(
+                    inspect_capture(&system, &operator, capture, &bssid, LIVE_CHECK_LIMIT),
+                    Ok((HandshakeEvidence::Handshake | HandshakeEvidence::Pmkid, _))
+                );
+                next_check = elapsed + HANDSHAKE_CHECK_PAUSE.max(check_started.elapsed() * 5);
+                if found {
+                    progress.set(format!(
+                        "capture {} · handshake material seen; saving the capture",
+                        format_bytes(size)
+                    ));
+                    return true;
+                }
+                let _ = write!(note, " ({checks} check(s))");
+            }
+            progress.set(note);
+            false
+        },
+    )?;
+
+    let captures = matching_files(&engagement.workspace, &prefix, ".cap")?;
+    let Some(latest) = captures.last().cloned() else {
+        if session.stopped_by_operator {
+            // Stopped before airodump-ng had written anything.
+            context
+                .logs
+                .push("The capture was stopped before anything was recorded.".to_owned());
+            return Err(Stopped.into());
+        }
+        bail!("capture completed without a .cap file");
+    };
+    let size = fs::metadata(&latest)?.len();
+    let hash = sha256_file(&latest)?;
     engagement.capture_prefix = Some(prefix);
     engagement.capture_sha256 = Some(hash.clone());
     engagement.capture_bytes = Some(size);
     engagement.capture_validation_message =
         Some("Capture saved; handshake validation pending.".to_owned());
     engagement.capture_handshake_validated = None;
+    let ending = if session.stopped_by_task {
+        " (ended early: handshake material seen)"
+    } else if session.stopped_by_operator {
+        " (stopped early by the operator)"
+    } else {
+        ""
+    };
     engagement.add_event(
         "passive_capture",
         format!(
-            "{duration}s; {} capture file(s); latest {} ({} bytes, sha256 {})",
+            "{}s{ending}; {} capture file(s); latest {} ({} bytes, sha256 {})",
+            session.elapsed.as_secs(),
             captures.len(),
             latest.display(),
             size,
             short_hash(&hash)
         ),
     );
-    store.save(engagement)?;
-    logs.push(format!(
-        "Saved capture {} ({} bytes, sha256 {}).",
+    context.store.save(engagement)?;
+    context.logs.push(format!(
+        "Saved capture {} ({} bytes, sha256 {}){ending}.",
         latest.display(),
         size,
         short_hash(&hash)
     ));
-    Ok(WorkflowOutput {
-        value: captures,
-        logs,
+
+    // The operator asked for the capture to stop, not for the saved file to
+    // be left unchecked. That request is dealt with; another one, made from
+    // here on, stops the check.
+    context.cancel.rearm();
+    context
+        .progress
+        .set("Checking the saved capture for a handshake.");
+    let validation = match validate_capture(context, engagement, &latest) {
+        Ok(validation) => Some(validation),
+        Err(error) => {
+            context
+                .logs
+                .push(format!("The saved capture could not be checked: {error:#}"));
+            None
+        }
+    };
+    Ok(CaptureSummary {
+        captures,
+        validation,
+        stopped_by_operator: session.stopped_by_operator,
+        stopped_on_handshake: session.stopped_by_task,
     })
 }
 
 pub fn validate_capture(
+    context: &mut TaskContext,
     engagement: &mut Engagement,
-    store: &EngagementStore,
     capture: &Path,
-) -> Result<WorkflowOutput<CaptureValidation>> {
+) -> Result<CaptureValidation> {
     let bssid = validate_bssid(
         engagement
             .target_bssid
@@ -538,98 +683,88 @@ pub fn validate_capture(
     if !capture.is_file() {
         bail!("capture does not exist: {}", capture.display());
     }
-    let metadata = fs::metadata(capture)?;
+    let capture_bytes = fs::metadata(capture)?.len();
     let hash = sha256_file(capture)?;
-
-    // Use an empty dictionary so aircrack exits quickly while still reporting handshake presence.
-    let empty_wordlist = engagement.workspace.join(".handshake-check.txt");
-    fs::write(&empty_wordlist, b"wifistriker-handshake-check\n")?;
-    let _cleanup = RemoveOnDrop(Some(empty_wordlist.clone()));
-
-    let timeout = binary("timeout")?;
-    let aircrack = binary("aircrack-ng")?;
-    let args = vec![
-        "--signal=KILL".into(),
-        "15s".into(),
-        aircrack.display().to_string(),
-        "-a".into(),
-        "2".into(),
-        "-w".into(),
-        empty_wordlist.display().to_string(),
-        "-b".into(),
-        bssid,
-        capture.display().to_string(),
-    ];
-    let command_display = format_command(timeout.as_os_str(), args.iter().map(OsStr::new));
-    let output = run_owned(timeout, args, &[0, 1, 124, 137])?;
-    let clean = sanitize_aircrack_output(&output.combined());
-    let lower = clean.to_ascii_lowercase();
-    let no_handshake = lower.contains("no valid wpa handshakes found")
-        || lower.contains("0 handshake")
-        || lower.contains("0 potential targets")
-        || lower.contains("no networks found");
-    let handshake_detected = !no_handshake
-        && (lower.contains("1 handshake")
-            || lower.contains("handshake)")
-            || (lower.contains("handshake") && lower.contains("wpa")));
-    let inconclusive = !handshake_detected && !no_handshake;
-    let message = if handshake_detected {
-        "Valid WPA handshake/EAPOL exchange detected in capture.".to_owned()
-    } else if no_handshake {
-        "No valid WPA handshake was found in the selected capture.".to_owned()
-    } else {
-        "Handshake validation inconclusive; review the capture manually before auditing.".to_owned()
-    };
-    let validation = CaptureValidation {
-        checked_at: Some(Utc::now()),
-        handshake_detected,
-        message: message.clone(),
-        capture_path: Some(capture.to_owned()),
-        capture_bytes: Some(metadata.len()),
-        capture_sha256: Some(hash.clone()),
-    };
+    let (evidence, command) = inspect_capture(
+        &context.system,
+        &context.cancel,
+        capture,
+        &bssid,
+        VALIDATION_LIMIT,
+    )?;
+    let message = evidence.message().to_owned();
     engagement.capture_sha256 = Some(hash.clone());
-    engagement.capture_bytes = Some(metadata.len());
-    engagement.capture_handshake_validated = if inconclusive {
-        None
-    } else {
-        Some(handshake_detected)
-    };
+    engagement.capture_bytes = Some(capture_bytes);
+    engagement.capture_handshake_validated = evidence.verdict();
     engagement.capture_validation_message = Some(message.clone());
     engagement.add_event(
         "capture_validated",
         format!(
             "{}; {} bytes; sha256 {}",
-            if handshake_detected {
-                "handshake detected"
-            } else {
-                "no handshake detected"
-            },
-            metadata.len(),
+            evidence.event_label(),
+            capture_bytes,
             short_hash(&hash)
         ),
     );
-    store.save(engagement)?;
-    let mut logs = vec![format!("$ {command_display}")];
-    logs.push(message.clone());
-    logs.push(format!(
+    context.store.save(engagement)?;
+    context.logs.push(format!("$ {command}"));
+    context.logs.push(message.clone());
+    context.logs.push(format!(
         "Capture: {} ({} bytes, sha256 {})",
         capture.display(),
-        metadata.len(),
+        capture_bytes,
         short_hash(&hash)
     ));
-    Ok(WorkflowOutput {
-        value: validation,
-        logs,
-    })
+    Ok(CaptureValidation { evidence, message })
+}
+
+/// Expands a gzip dictionary into a private file, watching for a stop.
+fn expand_wordlist(context: &TaskContext, source: &Path, target: &Path) -> Result<()> {
+    let mut decoder = GzDecoder::new(BufReader::new(fs::File::open(source)?));
+    let mut output = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(target)?;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut written = 0_u64;
+    loop {
+        if context.cancel.is_cancelled() {
+            return Err(Stopped.into());
+        }
+        let count = decoder
+            .read(&mut buffer)
+            .with_context(|| format!("could not expand {}", source.display()))?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count])?;
+        written += count as u64;
+        context.progress.set(format!(
+            "Expanding the compressed dictionary: {}",
+            format_bytes(written)
+        ));
+    }
+    Ok(())
+}
+
+/// How the dictionary is to be named in the engagement record.
+#[derive(Clone, Debug)]
+pub struct WordlistRecord {
+    pub name: Option<String>,
+    /// The checksum pinned for a managed dictionary. The file is hashed
+    /// before the audit; the name above is kept only if that hash matches.
+    pub sha256: Option<String>,
 }
 
 pub fn audit(
+    context: &mut TaskContext,
     engagement: &mut Engagement,
-    store: &EngagementStore,
     capture: &Path,
     wordlist: &Path,
-) -> Result<WorkflowOutput<AuditResult>> {
+    record: WordlistRecord,
+) -> Result<AuditResult> {
     let bssid = validate_bssid(
         engagement
             .target_bssid
@@ -642,97 +777,208 @@ pub fn audit(
     if !wordlist.is_file() {
         bail!("wordlist does not exist: {}", wordlist.display());
     }
+    let wordlist = std::path::absolute(wordlist)?;
+    // The record names the file that is really used: its hash is taken
+    // here, whatever the caller takes the file to be.
+    context
+        .progress
+        .set("Hashing the dictionary for the record.");
+    let wordlist_sha256 = sha256_file(&wordlist).ok();
+    let mut record = record;
+    if let Some(pinned) = record.sha256.take()
+        && wordlist_sha256.as_deref() != Some(pinned.as_str())
+    {
+        context.logs.push(format!(
+            "{} does not have the checksum pinned for {}; it is recorded as a local file.",
+            wordlist.display(),
+            record.name.as_deref().unwrap_or("the managed dictionary")
+        ));
+        record.name = wordlist
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+    }
     let mut temporary_wordlist = RemoveOnDrop(None);
     let prepared = if wordlist.extension() == Some(OsStr::new("gz")) {
         let path = engagement.workspace.join(".wordlist.txt");
-        let source = fs::File::open(wordlist)?;
-        let mut decoder = GzDecoder::new(source);
-        let mut target = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?;
-        io::copy(&mut decoder, &mut target)?;
         temporary_wordlist.0 = Some(path.clone());
+        expand_wordlist(context, &wordlist, &path)?;
         path
     } else {
-        wordlist.to_owned()
+        wordlist.clone()
     };
-    let aircrack = binary("aircrack-ng")?;
-    let tool_version = aircrack_version(&aircrack).ok();
-    let args = vec![
-        "-w".into(),
-        prepared.display().to_string(),
-        "-b".into(),
-        bssid,
-        capture.display().to_string(),
-    ];
-    let command_display = format_command(aircrack.as_os_str(), args.iter().map(OsStr::new));
-    let output = run_owned(aircrack, args, &[0, 1])?;
-    let combined = output.combined();
-    let result = parse_aircrack_output(&combined);
-    let capture_hash = sha256_file(capture).ok();
-    let capture_bytes = fs::metadata(capture).ok().map(|m| m.len());
+    let aircrack = context.system.tool("aircrack-ng")?;
+    let tool_version = aircrack_version(context, &aircrack).ok();
+    let invocation = Invocation::new(&aircrack)
+        .arg("-w")
+        .arg(&prepared)
+        .arg("-b")
+        .arg(&bssid)
+        .arg(capture)
+        .accept_any();
+    context.logs.push(format!("$ {}", invocation.display()));
+    if let Some(version) = &tool_version {
+        context.logs.push(format!("Tool: {version}"));
+    }
+    let progress = context.progress.clone();
+    progress.set("Reading the capture and the dictionary.");
+    let mut output = invocation.run_observed(&context.cancel, &mut |live| {
+        let mut screen = live.stdout();
+        if let Some(frame) = last_aircrack_progress(&screen) {
+            progress.set(match frame.total {
+                Some(total) => format!(
+                    "{} of {} candidates tested · {:.0} keys/s",
+                    frame.tested, total, frame.keys_per_second
+                ),
+                None => format!(
+                    "{} candidates tested · {:.0} keys/s",
+                    frame.tested, frame.keys_per_second
+                ),
+            });
+            progress.set_ratio(
+                frame
+                    .total
+                    .filter(|total| *total > 0)
+                    .map(|total| frame.tested as f64 / total as f64),
+            );
+        }
+        screen.zeroize();
+    })?;
+    // aircrack-ng prints the candidate it is testing and, at the end, the
+    // key itself: none of this text is logged, and it is wiped once read.
+    let mut combined = output.combined();
+    let mut parsed = parse_aircrack_audit(&combined);
+    combined.zeroize();
+    output.wipe();
+
+    let outcome = match parsed.outcome {
+        Some(outcome) => outcome,
+        None if output.cancelled => AuditOutcome::Stopped,
+        None => bail!(
+            "aircrack-ng did not complete the audit ({}): {}",
+            match output.status {
+                Some(status) => format!("exit status {status}"),
+                None => "terminated by a signal".to_owned(),
+            },
+            if parsed.tail.is_empty() {
+                "no explanation was printed"
+            } else {
+                &parsed.tail
+            }
+        ),
+    };
+    let guesses = parsed.progress.map(|frame| frame.tested);
+    let keys_per_second = parsed.progress.map(|frame| frame.keys_per_second);
+    let elapsed_seconds = output.elapsed.as_secs();
+    let tested = guesses
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "an unknown number of".to_owned());
+    let message = match outcome {
+        AuditOutcome::Recovered => "The supplied dictionary contained the passphrase.".to_owned(),
+        AuditOutcome::Exhausted => {
+            format!(
+                "The passphrase was not in the supplied dictionary ({tested} candidates tested)."
+            )
+        }
+        AuditOutcome::NoHandshake => {
+            "Audit not run: the capture has no WPA handshake or PMKID for the target.".to_owned()
+        }
+        AuditOutcome::TargetMissing => {
+            "Audit not run: the capture holds no frames from the selected target.".to_owned()
+        }
+        AuditOutcome::Stopped => format!(
+            "Audit stopped by the operator after {tested} candidates; the dictionary was not exhausted."
+        ),
+    };
 
     engagement.audit_capture_path = Some(capture.to_owned());
-    engagement.capture_sha256 = capture_hash;
-    engagement.capture_bytes = capture_bytes;
-    engagement.capture_handshake_validated = Some(
-        !combined
-            .to_ascii_lowercase()
-            .contains("no valid wpa handshakes found"),
-    );
-    engagement.capture_validation_message =
-        Some(if engagement.capture_handshake_validated == Some(false) {
-            "No valid WPA handshake was found in the selected capture.".to_owned()
-        } else {
-            "Capture used for offline audit.".to_owned()
-        });
+    engagement.capture_sha256 = sha256_file(capture).ok();
+    engagement.capture_bytes = fs::metadata(capture).ok().map(|data| data.len());
+    match outcome {
+        AuditOutcome::NoHandshake | AuditOutcome::TargetMissing => {
+            engagement.capture_handshake_validated = Some(false);
+            engagement.capture_validation_message = Some(
+                if outcome == AuditOutcome::NoHandshake {
+                    HandshakeEvidence::NoHandshake
+                } else {
+                    HandshakeEvidence::TargetAbsent
+                }
+                .message()
+                .to_owned(),
+            );
+        }
+        // Candidates can only be tested against handshake material.
+        _ if outcome == AuditOutcome::Recovered || guesses.is_some_and(|count| count > 0) => {
+            engagement.capture_handshake_validated = Some(true);
+            engagement.capture_validation_message =
+                Some("Capture used for offline audit.".to_owned());
+        }
+        _ => {}
+    }
+    engagement.audit_wordlist = record.name;
+    engagement.audit_wordlist_sha256 = wordlist_sha256;
     engagement.audit_tool_version = tool_version.clone();
-    engagement.audit_recovered = Some(result.recovered);
-    engagement.audit_recovered_secret = result.secret.as_ref().map(|s| s.0.clone());
-    engagement.audit_guesses = result.guesses;
-    engagement.audit_elapsed_seconds = result.elapsed_seconds;
-    engagement.audit_keys_per_second = result.keys_per_second;
-    engagement.audit_outcome = Some(result.message.clone());
+    engagement.audit_recovered = match outcome {
+        AuditOutcome::Recovered => Some(true),
+        AuditOutcome::Exhausted => Some(false),
+        _ => None,
+    };
+    engagement.audit_recovered_secret = parsed.secret.clone();
+    engagement.audit_guesses = guesses;
+    engagement.audit_elapsed_seconds = Some(elapsed_seconds);
+    engagement.audit_keys_per_second = keys_per_second;
+    engagement.audit_outcome = Some(message.clone());
     engagement.add_event(
         "offline_dictionary_audit",
         format!(
-            "{}{}",
-            result.message,
+            "{message}{}",
             tool_version
                 .as_ref()
-                .map(|v| format!("; {v}"))
+                .map(|version| format!("; {version}"))
                 .unwrap_or_default()
         ),
     );
-    store.save(engagement)?;
-    let mut logs = vec![format!("$ {command_display}")];
-    if let Some(version) = tool_version {
-        logs.push(format!("Tool: {version}"));
+    context.store.save(engagement)?;
+    context.logs.push(format!(
+        "Audit ended after {elapsed_seconds}s: {tested} candidates tested{}.",
+        keys_per_second
+            .map(|rate| format!(" at {rate:.0} keys/s"))
+            .unwrap_or_default()
+    ));
+    context.logs.push(message.clone());
+    if outcome == AuditOutcome::Recovered {
+        context.logs.push(
+            "The passphrase is shown on screen and stored in engagement.json; it is not written to this log."
+                .to_owned(),
+        );
     }
-    logs.extend(
-        sanitize_aircrack_output(&combined)
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::to_owned),
-    );
-    Ok(WorkflowOutput {
-        value: result,
-        logs,
+    Ok(AuditResult {
+        outcome,
+        secret: parsed.secret.take(),
+        guesses,
+        elapsed_seconds,
+        keys_per_second,
+        message,
     })
 }
 
-fn matching_files(directory: &Path, prefix: &OsStr, suffix: &str) -> Result<Vec<PathBuf>> {
-    let prefix = prefix.to_string_lossy();
+/// Files in the workspace that airodump-ng wrote for `prefix`, oldest first.
+fn matching_files(directory: &Path, prefix: &Path, suffix: &str) -> Result<Vec<PathBuf>> {
+    let prefix = prefix
+        .file_name()
+        .context("output prefix has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    let marker = format!("{prefix}-");
     let mut paths = fs::read_dir(directory)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name().is_some_and(|name| {
                 let name = name.to_string_lossy();
-                name.starts_with(prefix.as_ref()) && name.ends_with(suffix)
+                name.strip_prefix(marker.as_str()).is_some_and(|rest| {
+                    rest.strip_suffix(suffix)
+                        .is_some_and(|number| number.chars().all(|c| c.is_ascii_digit()))
+                })
             })
         })
         .collect::<Vec<_>>();
@@ -740,10 +986,10 @@ fn matching_files(directory: &Path, prefix: &OsStr, suffix: &str) -> Result<Vec<
     Ok(paths)
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 8192];
+    let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
@@ -762,13 +1008,819 @@ fn short_hash(hash: &str) -> &str {
     hash.get(..12).unwrap_or(hash)
 }
 
-fn aircrack_version(aircrack: &Path) -> Result<String> {
-    let output = run_owned(aircrack.to_path_buf(), vec!["--help".into()], &[0])?;
-    let combined = sanitize_aircrack_output(&output.combined());
+fn aircrack_version(context: &TaskContext, aircrack: &Path) -> Result<String> {
+    let output = Invocation::new(aircrack)
+        .arg("--help")
+        .accept_any()
+        .time_limit(QUERY_LIMIT)
+        .run(&context.cancel)?;
+    let combined = strip_terminal_control(&output.combined());
     let line = combined
         .lines()
         .find(|line| line.to_ascii_lowercase().contains("aircrack"))
         .unwrap_or("aircrack-ng")
         .trim();
     Ok(line.chars().take(120).collect())
+}
+
+/// Stand-ins for the privileged helper and for every external tool, so the
+/// workflows can be exercised without privileges or a wireless adapter.
+#[cfg(test)]
+pub(crate) mod stubs {
+    use crate::command::System;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    pub(crate) const AIRODUMP_CSV: &str = "BSSID, First time seen, Last time seen, channel, Speed, Privacy, Cipher, Authentication, Power, # beacons, # IV, LAN IP, ID-length, ESSID, Key\r\n00:0D:93:EB:B0:8C, x, x, 6, 54, WPA2, CCMP, PSK, -42, 100, 0, 0.0.0.0, 4, test, \r\n\r\nStation MAC, First time seen, Last time seen, Power, # packets, BSSID, Probed ESSIDs\r\n02:00:00:00:00:99, x, x, -50, 12, 00:0D:93:EB:B0:8C,\r\n";
+
+    /// Writes the stand-ins below `root` and returns a `System` that uses
+    /// only them. Their behaviour is read from files in `root/state`:
+    /// `type` (the adapter's mode), `routes`, `nm`, `refuse` (a reason for
+    /// the helper to refuse monitor mode), `stop.refuse`, `stop.fail` and
+    /// `stop.hangup-once` (monitor-stop refuses an adapter in use, fails, or
+    /// dies of a hangup the first time), `wait` (scans run
+    /// until stopped), `session` (how a recording session goes: `absent`
+    /// ends at once with nothing recorded, `empty` records nothing until it
+    /// is stopped, `slow` delivers over several seconds, `stall` never
+    /// finishes), `csv`, `table` and `audit` (which recorded aircrack-ng
+    /// output to replay), `table.delay` (seconds aircrack-ng takes to answer)
+    /// and `audit.status`.
+    pub(crate) fn install(root: &Path) -> System {
+        let tools = root.join("tools");
+        let state = root.join("state");
+        let staging = root.join("staging");
+        for directory in [&tools, &state, &staging] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/aircrack");
+        let script = |name: &str, body: String| {
+            let path = tools.join(name);
+            fs::write(
+                &path,
+                format!("#!/bin/sh\nstate='{}'\n{body}", state.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        script(
+            "aircrack-ng",
+            format!(
+                r#"fixtures='{}'
+printf '%s\n' "$*" >> "$state/aircrack.calls"
+if [ "$1" = --help ]; then echo '  Aircrack-ng 1.7  - (C) 2006-2022 Thomas d Otreppe'; exit 0; fi
+if [ "$1" = -w ]; then
+  cat "$fixtures/$(cat "$state/audit").txt"
+  exit "$(cat "$state/audit.status" 2>/dev/null || echo 0)"
+fi
+[ ! -f "$state/table.delay" ] || sleep "$(cat "$state/table.delay")"
+cat "$fixtures/$(cat "$state/table").txt"
+"#,
+                fixtures.display()
+            ),
+        );
+        script(
+            "ip",
+            r#"[ ! -f "$state/routes" ] || cat "$state/routes"
+"#
+            .to_owned(),
+        );
+        script(
+            "iw",
+            r#"printf 'phy#0\n\tInterface wlan-test\n\t\taddr 02:00:00:00:00:10\n\t\ttype %s\n' "$(cat "$state/type" 2>/dev/null || echo managed)"
+"#
+            .to_owned(),
+        );
+        script(
+            "nmcli",
+            r#"[ ! -f "$state/nm" ] || cat "$state/nm"
+"#
+            .to_owned(),
+        );
+        let helper = script(
+            "helper",
+            format!(
+                r#"staging='{}'
+printf '%s\n' "$*" >> "$state/helper.calls"
+[ "$1" = protocol-2 ] || {{ echo 'wifistriker-privileged: protocol mismatch' >&2; exit 1; }}
+shift
+session=$(cat "$state/session" 2>/dev/null || echo normal)
+case "$1" in
+  monitor-start)
+    [ ! -f "$state/refuse" ] || {{ echo "wifistriker-privileged: $(cat "$state/refuse")" >&2; exit 1; }}
+    echo monitor > "$state/type" ;;
+  monitor-stop)
+    [ ! -f "$state/stop.refuse" ] || {{ echo "wifistriker-privileged: refusing to reset $2: it is not in monitor mode and carries a live connection" >&2; exit 1; }}
+    [ ! -f "$state/stop.fail" ] || {{ echo 'wifistriker-privileged: stub failure' >&2; exit 1; }}
+    [ ! -f "$state/stop.hangup-once" ] || {{ rm -f "$state/stop.hangup-once"; kill -HUP $$; }}
+    echo managed > "$state/type" ;;
+  scan)
+    name=$(basename "$4")
+    case "$session" in
+      absent) exit 0 ;;
+      empty) cat > /dev/null; exit 0 ;;
+      stall) cat > /dev/null; exec sleep 60 ;;
+    esac
+    cat "$state/csv" > "$staging/$name-01.csv"
+    echo "live $staging/$name-01.csv"
+    [ ! -f "$state/wait" ] || cat > /dev/null
+    if [ "$session" = slow ]; then
+      # A recording that takes longer to copy than a stop is given.
+      for part in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do printf 'filler %s\r\n' "$part" >> "$4-01.csv.part"; sleep 0.3; done
+      rm "$4-01.csv.part"
+    fi
+    cp "$staging/$name-01.csv" "$4-01.csv" ;;
+  capture)
+    name=$(basename "$6")
+    [ "$session" != empty ] || {{ cat > /dev/null; exit 0; }}
+    printf 'capture-bytes' > "$staging/$name-01.cap"
+    cat "$state/csv" > "$staging/$name-01.csv"
+    echo "live $staging/$name-01.cap"
+    echo "live $staging/$name-01.csv"
+    cat > /dev/null
+    cp "$staging/$name-01.cap" "$6-01.cap"
+    cp "$staging/$name-01.csv" "$6-01.csv" ;;
+  *) echo 'wifistriker-privileged: unsupported action or argument count' >&2; exit 1 ;;
+esac
+"#,
+                staging.display()
+            ),
+        );
+        fs::write(state.join("csv"), AIRODUMP_CSV).unwrap();
+        fs::write(state.join("table"), "table-handshake").unwrap();
+        fs::write(state.join("audit"), "audit-key-found").unwrap();
+        System::stub(helper, tools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    struct Sandbox {
+        root: tempfile::TempDir,
+        context: TaskContext,
+        engagement: Engagement,
+    }
+
+    impl Sandbox {
+        /// A workspace with stand-ins for the helper and for every tool. The
+        /// stand-ins read what to do from files in `state/`.
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let system = stubs::install(root.path());
+            let store = EngagementStore::new(Some(root.path().join("data"))).unwrap();
+            let mut engagement = store.create("Operator", "SOW-42").unwrap();
+            engagement.interface = Some("wlan-test".to_owned());
+            engagement.target_bssid = Some("00:0D:93:EB:B0:8C".to_owned());
+            engagement.target_essid = Some("test".to_owned());
+            engagement.target_channel = Some(6);
+            let context = TaskContext {
+                system,
+                store,
+                cancel: CancelToken::new(),
+                progress: Progress::default(),
+                monitor: MonitorState::default(),
+                logs: Vec::new(),
+            };
+            Self {
+                root,
+                context,
+                engagement,
+            }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            fs::write(self.root.path().join("state").join(name), value).unwrap();
+        }
+
+        fn calls(&self, name: &str) -> String {
+            fs::read_to_string(self.root.path().join("state").join(name)).unwrap_or_default()
+        }
+
+        fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
+            let path = self.engagement.workspace.join(name);
+            fs::write(&path, contents).unwrap();
+            path
+        }
+
+        fn events(&self) -> String {
+            self.engagement
+                .events
+                .iter()
+                .map(|event| format!("{}: {}\n", event.event, event.detail))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn validation_confirms_a_handshake() {
+        let mut sandbox = Sandbox::new();
+        let capture = sandbox.file("manual.cap", b"capture");
+        let validation =
+            validate_capture(&mut sandbox.context, &mut sandbox.engagement, &capture).unwrap();
+        assert_eq!(validation.evidence, HandshakeEvidence::Handshake);
+        assert_eq!(sandbox.engagement.capture_handshake_validated, Some(true));
+        assert!(
+            sandbox
+                .events()
+                .contains("capture_validated: handshake found")
+        );
+        // No dictionary and no BSSID filter: aircrack-ng prints its table.
+        assert_eq!(
+            sandbox.calls("aircrack.calls").trim(),
+            capture.display().to_string()
+        );
+    }
+
+    #[test]
+    fn validation_tells_no_handshake_from_inconclusive() {
+        let mut sandbox = Sandbox::new();
+        let capture = sandbox.file("manual.cap", b"capture");
+        sandbox.engagement.target_bssid = Some("00:0B:86:C2:A4:85".to_owned());
+        sandbox.set("table", "table-no-handshake");
+        let validation =
+            validate_capture(&mut sandbox.context, &mut sandbox.engagement, &capture).unwrap();
+        assert_eq!(validation.evidence, HandshakeEvidence::NoHandshake);
+        assert_eq!(sandbox.engagement.capture_handshake_validated, Some(false));
+        assert!(
+            sandbox
+                .events()
+                .contains("capture_validated: no handshake;")
+        );
+
+        // Output that is not a network table decides nothing.
+        sandbox.set("table", "audit-missing-dictionary");
+        let validation =
+            validate_capture(&mut sandbox.context, &mut sandbox.engagement, &capture).unwrap();
+        assert_eq!(validation.evidence, HandshakeEvidence::Inconclusive);
+        assert_eq!(sandbox.engagement.capture_handshake_validated, None);
+        assert!(
+            sandbox
+                .events()
+                .contains("capture_validated: inconclusive;")
+        );
+    }
+
+    #[test]
+    fn audit_records_a_recovered_key_without_logging_it() {
+        let mut sandbox = Sandbox::new();
+        let capture = sandbox.file("manual.cap", b"capture");
+        let wordlist = sandbox.file("list.txt", b"one\ntwo\n");
+        let result = audit(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            &wordlist,
+            WordlistRecord {
+                name: Some("list.txt".to_owned()),
+                sha256: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.outcome, AuditOutcome::Recovered);
+        assert_eq!(
+            result.secret.as_ref().map(|s| s.0.as_str()),
+            Some("biscotte")
+        );
+        assert_eq!(result.guesses, Some(2294));
+        let engagement = &sandbox.engagement;
+        assert_eq!(engagement.audit_recovered, Some(true));
+        assert_eq!(
+            engagement
+                .audit_recovered_secret
+                .as_ref()
+                .map(|s| s.0.as_str()),
+            Some("biscotte")
+        );
+        assert_eq!(engagement.audit_guesses, Some(2294));
+        assert_eq!(engagement.capture_handshake_validated, Some(true));
+        assert_eq!(engagement.audit_wordlist.as_deref(), Some("list.txt"));
+        assert!(
+            engagement
+                .audit_tool_version
+                .as_deref()
+                .is_some_and(|version| version.contains("Aircrack-ng 1.7"))
+        );
+        // Neither the key nor aircrack-ng's screen reaches the activity log.
+        let logs = sandbox.context.logs.join("\n");
+        assert!(!logs.contains("biscotte"), "{logs}");
+        assert!(!logs.contains("Master Key"), "{logs}");
+        assert!(!sandbox.events().contains("biscotte"));
+        let saved = fs::read_to_string(engagement.workspace.join("engagement.json")).unwrap();
+        assert!(saved.contains("\"audit_recovered_secret\": \"biscotte\""));
+    }
+
+    #[test]
+    fn audit_reports_an_exhausted_dictionary_with_real_counts() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("audit", "audit-key-not-found");
+        let capture = sandbox.file("manual.cap", b"capture");
+        let wordlist = sandbox.file("list.txt", b"one\n");
+        let record = WordlistRecord {
+            name: None,
+            sha256: None,
+        };
+        let result = audit(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            &wordlist,
+            record,
+        )
+        .unwrap();
+        assert_eq!(result.outcome, AuditOutcome::Exhausted);
+        assert_eq!(result.guesses, Some(1));
+        assert_eq!(sandbox.engagement.audit_recovered, Some(false));
+        assert!(result.message.contains("1 candidates tested"));
+    }
+
+    #[test]
+    fn a_failed_audit_is_an_error_and_records_no_result() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("audit", "audit-missing-dictionary");
+        let capture = sandbox.file("manual.cap", b"capture");
+        let wordlist = sandbox.file("list.txt", b"one\n");
+        let record = WordlistRecord {
+            name: None,
+            sha256: None,
+        };
+        let error = audit(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            &wordlist,
+            record,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("did not complete the audit"),
+            "{error}"
+        );
+        assert_eq!(sandbox.engagement.audit_recovered, None);
+        assert_eq!(sandbox.engagement.audit_outcome, None);
+        assert_eq!(sandbox.engagement.capture_handshake_validated, None);
+    }
+
+    #[test]
+    fn an_audit_without_the_target_is_not_an_exhausted_dictionary() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("audit", "audit-target-missing");
+        sandbox.set("audit.status", "1");
+        let capture = sandbox.file("manual.cap", b"capture");
+        let wordlist = sandbox.file("list.txt", b"one\n");
+        let record = WordlistRecord {
+            name: None,
+            sha256: None,
+        };
+        let result = audit(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            &wordlist,
+            record,
+        )
+        .unwrap();
+        assert_eq!(result.outcome, AuditOutcome::TargetMissing);
+        assert_eq!(sandbox.engagement.audit_recovered, None);
+        assert_eq!(sandbox.engagement.capture_handshake_validated, Some(false));
+        assert!(
+            sandbox
+                .engagement
+                .audit_outcome
+                .as_deref()
+                .is_some_and(|outcome| outcome.starts_with("Audit not run"))
+        );
+    }
+
+    #[test]
+    fn audit_expands_a_compressed_dictionary_and_removes_the_copy() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let mut sandbox = Sandbox::new();
+        let capture = sandbox.file("manual.cap", b"capture");
+        let wordlist = sandbox.engagement.workspace.join("list.txt.gz");
+        let mut encoder = GzEncoder::new(fs::File::create(&wordlist).unwrap(), Compression::fast());
+        encoder.write_all(b"one\ntwo\n").unwrap();
+        encoder.finish().unwrap();
+        let record = WordlistRecord {
+            name: None,
+            sha256: None,
+        };
+        audit(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            &wordlist,
+            record,
+        )
+        .unwrap();
+        assert!(
+            sandbox
+                .calls("aircrack.calls")
+                .contains("/.wordlist.txt -b ")
+        );
+        assert!(!sandbox.engagement.workspace.join(".wordlist.txt").exists());
+    }
+
+    #[test]
+    fn scan_reads_what_the_helper_delivers() {
+        let mut sandbox = Sandbox::new();
+        let summary = passive_scan(&mut sandbox.context, &mut sandbox.engagement, 60).unwrap();
+        assert!(!summary.stopped_early);
+        assert_eq!(summary.access_points.len(), 1);
+        assert_eq!(summary.access_points[0].essid, "test");
+        let call = sandbox.calls("helper.calls");
+        assert!(call.starts_with("protocol-2 scan wlan-test 60 /"), "{call}");
+        assert!(sandbox.engagement.scan_prefix.is_some());
+        assert!(sandbox.events().contains("passive_discovery"));
+    }
+
+    #[test]
+    fn a_stopped_scan_keeps_its_partial_results() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("wait", "");
+        let cancel = sandbox.context.cancel.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let summary = passive_scan(&mut sandbox.context, &mut sandbox.engagement, 900).unwrap();
+        stopper.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(summary.stopped_early);
+        assert_eq!(summary.access_points.len(), 1);
+        assert!(sandbox.events().contains("stopped early by the operator"));
+    }
+
+    #[test]
+    fn capture_ends_as_soon_as_the_handshake_is_recorded() {
+        let mut sandbox = Sandbox::new();
+        let started = Instant::now();
+        let summary =
+            capture_handshake(&mut sandbox.context, &mut sandbox.engagement, 7200).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert!(summary.stopped_on_handshake);
+        assert!(!summary.stopped_by_operator);
+        assert_eq!(summary.captures.len(), 1);
+        assert_eq!(
+            summary.validation.map(|validation| validation.evidence),
+            Some(HandshakeEvidence::Handshake)
+        );
+        assert_eq!(sandbox.engagement.capture_handshake_validated, Some(true));
+        assert_eq!(sandbox.engagement.capture_bytes, Some(13));
+        assert!(
+            sandbox
+                .events()
+                .contains("ended early: handshake material seen")
+        );
+        let call = sandbox.calls("helper.calls");
+        assert!(
+            call.starts_with("protocol-2 capture wlan-test 7200 00:0D:93:EB:B0:8C 6 /"),
+            "{call}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_capture_is_saved_and_checked() {
+        let mut sandbox = Sandbox::new();
+        sandbox.engagement.target_bssid = Some("00:0B:86:C2:A4:85".to_owned());
+        sandbox.set("table", "table-no-handshake");
+        let cancel = sandbox.context.cancel.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            cancel.cancel();
+        });
+        let summary =
+            capture_handshake(&mut sandbox.context, &mut sandbox.engagement, 7200).unwrap();
+        stopper.join().unwrap();
+        assert!(summary.stopped_by_operator);
+        assert!(!summary.stopped_on_handshake);
+        assert_eq!(
+            summary.validation.map(|validation| validation.evidence),
+            Some(HandshakeEvidence::NoHandshake)
+        );
+        assert_eq!(sandbox.engagement.capture_handshake_validated, Some(false));
+    }
+
+    #[test]
+    fn a_scan_stopped_before_anything_was_recorded_is_a_stop_not_an_error() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("session", "empty");
+        let cancel = sandbox.context.cancel.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            cancel.cancel();
+        });
+        let error = passive_scan(&mut sandbox.context, &mut sandbox.engagement, 900).unwrap_err();
+        stopper.join().unwrap();
+        assert!(error.is::<Stopped>(), "{error:#}");
+        assert!(sandbox.engagement.scan_prefix.is_none());
+        assert!(
+            sandbox
+                .context
+                .logs
+                .iter()
+                .any(|line| line.contains("stopped before anything was recorded"))
+        );
+    }
+
+    #[test]
+    fn a_capture_stopped_before_anything_was_recorded_is_a_stop_not_an_error() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("session", "empty");
+        let cancel = sandbox.context.cancel.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            cancel.cancel();
+        });
+        let error =
+            capture_handshake(&mut sandbox.context, &mut sandbox.engagement, 7200).unwrap_err();
+        stopper.join().unwrap();
+        assert!(error.is::<Stopped>(), "{error:#}");
+        assert!(sandbox.engagement.capture_prefix.is_none());
+    }
+
+    #[test]
+    fn a_session_that_ends_by_itself_without_a_recording_is_an_error() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("session", "absent");
+        let error = passive_scan(&mut sandbox.context, &mut sandbox.engagement, 60).unwrap_err();
+        assert!(!error.is::<Stopped>());
+        assert!(
+            error.to_string().contains("without an airodump CSV file"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_recording_that_takes_long_to_copy_is_waited_for() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("wait", "");
+        sandbox.set("session", "slow");
+        let cancel = sandbox.context.cancel.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let summary = passive_scan(&mut sandbox.context, &mut sandbox.engagement, 900).unwrap();
+        stopper.join().unwrap();
+        // The copy outlasts the time a stop is given, and is not cut short.
+        assert!(started.elapsed() > SESSION_STOP_GRACE);
+        assert!(summary.stopped_early);
+        assert_eq!(summary.access_points.len(), 1);
+    }
+
+    #[test]
+    fn a_helper_that_stalls_after_a_stop_is_given_up_on() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("session", "stall");
+        let cancel = sandbox.context.cancel.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let error = passive_scan(&mut sandbox.context, &mut sandbox.engagement, 900).unwrap_err();
+        stopper.join().unwrap();
+        assert!(!error.is::<Stopped>());
+        assert!(
+            error
+                .to_string()
+                .contains("did not end the session on time"),
+            "{error:#}"
+        );
+        assert!(started.elapsed() >= SESSION_STOP_GRACE);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_second_stop_ends_the_check_of_a_stopped_capture() {
+        let mut sandbox = Sandbox::new();
+        sandbox.engagement.target_bssid = Some("00:0B:86:C2:A4:85".to_owned());
+        sandbox.set("table", "table-no-handshake");
+        // aircrack-ng takes far longer than the test may: only a stop that
+        // still reaches the task after the capture has ended gets it done.
+        sandbox.set("table.delay", "40");
+        let cancel = sandbox.context.cancel.clone();
+        let progress = sandbox.context.progress.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            cancel.cancel();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !progress
+                .snapshot()
+                .note
+                .starts_with("Checking the saved capture")
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            // The first request was for the capture; this one is for the check.
+            assert!(!cancel.is_cancelled());
+            thread::sleep(Duration::from_millis(200));
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let summary =
+            capture_handshake(&mut sandbox.context, &mut sandbox.engagement, 7200).unwrap();
+        stopper.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(summary.stopped_by_operator);
+        assert!(summary.validation.is_none());
+        // The capture itself is saved, with its verdict still open.
+        assert_eq!(summary.captures.len(), 1);
+        assert!(sandbox.engagement.capture_sha256.is_some());
+        assert_eq!(sandbox.engagement.capture_handshake_validated, None);
+        assert!(
+            sandbox
+                .context
+                .logs
+                .iter()
+                .any(|line| line.contains("could not be checked"))
+        );
+    }
+
+    #[test]
+    fn the_dictionary_is_recorded_by_what_it_holds_not_by_where_it_lies() {
+        let mut sandbox = Sandbox::new();
+        let capture = sandbox.file("manual.cap", b"capture");
+        let wordlist = sandbox.file("managed-name.txt", b"password\nbiscotte\n");
+        let actual = sha256_file(&wordlist).unwrap();
+
+        // A file at a managed dictionary's place with other contents.
+        audit(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            &wordlist,
+            WordlistRecord {
+                name: Some("Managed list".to_owned()),
+                sha256: Some("0".repeat(64)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sandbox.engagement.audit_wordlist.as_deref(),
+            Some("managed-name.txt")
+        );
+        assert_eq!(
+            sandbox.engagement.audit_wordlist_sha256.as_deref(),
+            Some(actual.as_str())
+        );
+        assert!(
+            sandbox
+                .context
+                .logs
+                .iter()
+                .any(|line| line.contains("does not have the checksum pinned for Managed list"))
+        );
+
+        // The same file under the checksum it really has keeps its name.
+        audit(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            &wordlist,
+            WordlistRecord {
+                name: Some("Managed list".to_owned()),
+                sha256: Some(actual.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sandbox.engagement.audit_wordlist.as_deref(),
+            Some("Managed list")
+        );
+        assert_eq!(
+            sandbox.engagement.audit_wordlist_sha256.as_deref(),
+            Some(actual.as_str())
+        );
+    }
+
+    #[test]
+    fn monitor_mode_is_tracked_for_restoration() {
+        let mut sandbox = Sandbox::new();
+        ensure_monitor_mode(&mut sandbox.context, &mut sandbox.engagement).unwrap();
+        assert_eq!(sandbox.context.monitor.get().as_deref(), Some("wlan-test"));
+        assert!(sandbox.events().contains("monitor_mode_enabled: wlan-test"));
+        // A second request finds the adapter ready and changes nothing.
+        ensure_monitor_mode(&mut sandbox.context, &mut sandbox.engagement).unwrap();
+        assert_eq!(
+            sandbox
+                .calls("helper.calls")
+                .matches("monitor-start")
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            restore_interface(&mut sandbox.context, "wlan-test").unwrap(),
+            Restoration::Restored
+        );
+        assert_eq!(sandbox.context.monitor.get(), None);
+        assert!(
+            sandbox
+                .calls("helper.calls")
+                .contains("protocol-2 monitor-stop wlan-test")
+        );
+    }
+
+    #[test]
+    fn monitor_mode_is_refused_on_a_connected_adapter() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("nm", "wlan-test:wifi:connected\n");
+        let error = ensure_monitor_mode(&mut sandbox.context, &mut sandbox.engagement).unwrap_err();
+        assert!(error.to_string().contains("live connectivity"), "{error}");
+        assert_eq!(sandbox.context.monitor.get(), None);
+        assert!(sandbox.calls("helper.calls").is_empty());
+    }
+
+    #[test]
+    fn a_refused_monitor_switch_restores_the_adapter_and_explains_itself() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("refuse", "wlan-test is hardware-blocked");
+        let error = ensure_monitor_mode(&mut sandbox.context, &mut sandbox.engagement).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("the adapter was restored"), "{text}");
+        assert!(text.contains("wlan-test is hardware-blocked"), "{text}");
+        assert_eq!(sandbox.context.monitor.get(), None);
+        assert!(
+            sandbox
+                .calls("helper.calls")
+                .contains("monitor-stop wlan-test")
+        );
+    }
+
+    #[test]
+    fn a_refused_switch_on_an_adapter_in_use_does_not_leave_it_claimed() {
+        let mut sandbox = Sandbox::new();
+        // The helper sees a connection that the first look did not, refuses
+        // the switch, and then refuses to reset an adapter that is in use.
+        sandbox.set(
+            "refuse",
+            "refusing monitor mode on an active interface: wlan-test",
+        );
+        sandbox.set("stop.refuse", "");
+        let error = ensure_monitor_mode(&mut sandbox.context, &mut sandbox.engagement).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("was left as it is"), "{text}");
+        assert!(text.contains("active interface"), "{text}");
+        assert_eq!(sandbox.context.monitor.get(), None);
+    }
+
+    #[test]
+    fn an_adapter_that_is_back_in_use_is_no_longer_tracked() {
+        let mut sandbox = Sandbox::new();
+        ensure_monitor_mode(&mut sandbox.context, &mut sandbox.engagement).unwrap();
+        assert_eq!(sandbox.context.monitor.get().as_deref(), Some("wlan-test"));
+        sandbox.set("stop.refuse", "");
+        assert_eq!(
+            restore_interface(&mut sandbox.context, "wlan-test").unwrap(),
+            Restoration::InUse
+        );
+        assert_eq!(sandbox.context.monitor.get(), None);
+        assert!(
+            sandbox
+                .context
+                .logs
+                .iter()
+                .any(|line| line.contains("nothing to restore"))
+        );
+    }
+
+    #[test]
+    fn a_restoration_that_fails_keeps_the_adapter_tracked() {
+        let mut sandbox = Sandbox::new();
+        ensure_monitor_mode(&mut sandbox.context, &mut sandbox.engagement).unwrap();
+        sandbox.set("stop.fail", "");
+        let error = restore_interface(&mut sandbox.context, "wlan-test").unwrap_err();
+        assert!(error.to_string().contains("stub failure"), "{error:#}");
+        // Leaving the program must still try to hand it back.
+        assert_eq!(sandbox.context.monitor.get().as_deref(), Some("wlan-test"));
+    }
+
+    #[test]
+    fn output_prefixes_never_collide() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = unique_prefix(directory.path(), "scan");
+        fs::write(format!("{}-01.csv", first.display()), b"").unwrap();
+        let second = unique_prefix(directory.path(), "scan");
+        assert_ne!(first, second);
+        assert!(
+            matching_files(directory.path(), &first, ".csv")
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(
+            matching_files(directory.path(), &second, ".csv")
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

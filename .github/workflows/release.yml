@@ -5,11 +5,42 @@ on:
     tags:
       - "v*"
 
+# Each job gets only what it needs; the job that publishes asks for more below.
 permissions:
-  contents: write
+  contents: read
 
+# Actions are pinned to full commit hashes. The comment beside each names the
+# release that hash belongs to; update the two together.
+#
+# install.sh verifies release archives against this file's name and the release
+# tag. If this workflow is renamed, or the attestation step moves into another
+# workflow, SIGNER_WORKFLOW in install.sh has to change with it.
 jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Tag matches the crate version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with Cargo.toml
+        run: |
+          version=$(awk -F'"' '
+            /^\[/ { in_package = ($0 == "[package]") }
+            in_package && /^version *=/ { print $2; exit }
+          ' Cargo.toml)
+          if [ -z "$version" ] || [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version \"$version\" in Cargo.toml"
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME matches Cargo.toml."
+
   build:
+    needs: [checks, version]
     strategy:
       fail-fast: false
       matrix:
@@ -20,9 +51,12 @@ jobs:
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - name: Install static-linker toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -47,7 +81,7 @@ jobs:
           archive="dist/wifistriker-${{ matrix.target }}.tar.gz"
           tar -C "dist/package-${{ matrix.target }}" -czf "$archive" .
           (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -59,14 +93,28 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its files
+      id-token: write # obtain the certificate that signs the provenance
+      attestations: write # store the provenance with the repository
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Check the archives against their checksum files
+        run: |
+          cd dist
+          sha256sum --check --strict ./*.sha256
+      # Signed here, in this workflow and on the tag, so that the provenance
+      # names what the installer expects. This job runs no project code.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/*
           generate_release_notes: true

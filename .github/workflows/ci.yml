@@ -2,32 +2,85 @@ name: CI
 
 on:
   push:
+    branches:
+      - "**"
   pull_request:
+  # The release workflow runs these same checks before it builds anything.
+  workflow_call:
 
 permissions:
   contents: read
 
+# Actions are pinned to full commit hashes. The comment beside each names the
+# release that hash belongs to; update the two together.
 jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
           components: clippy,rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Tests
-        run: cargo test --all-targets
-      - name: Installer checks
+        run: cargo test --all-targets --locked
+      - name: Shell script checks
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck install.sh scripts/test-installer.sh packaging/wifistriker-privileged
+          shellcheck install.sh packaging/wifistriker-privileged \
+            scripts/test-installer.sh scripts/test-helper.sh
           sh -n install.sh
           sh -n packaging/wifistriker-privileged
           bash -n scripts/test-installer.sh
-          WIFISTRIKER_TEST_SYSTEM_INSTALL=1 bash scripts/test-installer.sh
+          bash -n scripts/test-helper.sh
+      - name: Privileged helper tests
+        run: WIFISTRIKER_TEST_HELPER_REQUIRED=1 bash scripts/test-helper.sh
+      - name: Installer tests
+        run: WIFISTRIKER_TEST_SYSTEM_INSTALL=1 bash scripts/test-installer.sh
+
+  msrv:
+    name: Oldest supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the Rust version that Cargo.toml declares
+        id: declared
+        run: |
+          version=$(awk -F'"' '/^rust-version *=/ { print $2; exit }' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "Cargo.toml declares no rust-version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: ${{ steps.declared.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Compile with that version
+        run: cargo check --locked --all-targets
+
+  audit:
+    name: Known vulnerabilities in dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo audit
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit

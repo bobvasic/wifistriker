@@ -47,6 +47,11 @@ menu. It also installs a root-owned, argument-validating helper so normal
 WiFiStriker sessions do not repeatedly request the administrator password.
 Rust and Cargo are not required.
 
+When the GitHub CLI (`gh`) is installed and signed in, the installer also
+checks that the archive was built by this repository's release workflow, and
+stops if that check fails. See
+[Build provenance](docs/installation.md#build-provenance).
+
 After installation:
 
 ```bash
@@ -68,14 +73,18 @@ Supported package-manager families are Debian/Ubuntu/Kali (`apt`), Fedora/RHEL
 - Runs bounded passive `airodump-ng` discovery across 2.4 and 5 GHz.
 - Lets the operator select an observed BSSID instead of typing arbitrary targets.
 - Pins a passive capture to that BSSID and channel while waiting for a natural
-  WPA authentication exchange.
+  WPA authentication exchange, and ends the capture as soon as a handshake or
+  PMKID has been recorded.
+- Checks the capture for a handshake or PMKID and reports one of three results:
+  found, not found, or inconclusive.
 - Runs `aircrack-ng` offline against a plain or gzip-compressed dictionary.
 - Offers five managed dictionaries with resumable downloads, pinned versions,
   and SHA-256 verification.
-- Shows the recovered passphrase to the authorized operator (with clipboard copy),
-  records it in engagement evidence/report for remediation, and zeroizes the
-  in-memory result when dismissed.
-- Restores the adapter to managed mode and returns it to NetworkManager.
+- Shows the recovered passphrase to the authorized operator (with clipboard copy)
+  and records it in `engagement.json` and in the generated reports for
+  remediation. Dismissing the pop-up only hides it.
+- Restores the adapter to managed mode and returns it to NetworkManager, also
+  when the program is interrupted or its terminal is closed.
 - Produces a private Markdown/PDF assessment report with scope, evidence hashes,
   validation outcome, recovered credential (when found), and remediation guidance.
 
@@ -89,17 +98,21 @@ WiFiStriker has several guardrails by design:
 2. Targets must come from the current passive discovery table.
 3. An interface carrying an active connection or the default route cannot be
    selected for monitor mode.
-4. Capture commands are bounded by `timeout` and never include deauthentication.
+4. Scans and captures run for a bounded time, can be stopped early, and never
+   include deauthentication.
 5. Privileged operations go through a root-owned helper that accepts only
    validated monitor, restore, passive-scan, and passive-capture actions.
 6. Engagement directories use mode `0700`; state and reports use `0600`.
-7. Capture evidence is recorded with size/SHA-256 and handshake validation can be
-   checked before the offline audit.
+7. Capture evidence is recorded with size/SHA-256, and the capture is checked
+   for a handshake or PMKID before the offline audit. A check that could not
+   decide is reported as inconclusive, not as "no handshake".
 8. A compressed dictionary is expanded to a private temporary file and removed
    immediately after the audit.
 9. Managed dictionaries are stored privately and accepted only after their
    pinned SHA-256 digest matches.
-10. Quitting restores an active audit adapter before the program exits.
+10. Quitting, an interrupt (`SIGINT`, `SIGTERM`) or a closed terminal stops the
+    running task and restores the adapter that the session put into monitor
+    mode before the program exits.
 
 See [DISCLAIMER.md](DISCLAIMER.md) for the complete legal notice and
 [SECURITY.md](SECURITY.md) for the threat model and responsible-use policy.
@@ -109,7 +122,7 @@ See [DISCLAIMER.md](DISCLAIMER.md) for the complete legal notice and
 - Linux
 - A dedicated monitor-mode-capable Wi-Fi adapter
 - `aircrack-ng`, `airodump-ng`, `curl`, `iw`, `ip`, `rfkill`, `setpriv`,
-  `sudo`, and NetworkManager's `nmcli`
+  `sudo`, `timeout`, and NetworkManager's `nmcli`
 
 The one-command installer handles the software requirements. For manual
 installation on Ubuntu/Debian:
@@ -140,8 +153,13 @@ cargo install --path .
 wifistriker
 ```
 
-Building from source requires Rust 1.88 or newer. End users can use the
+Building from source requires Rust 1.89 or newer. End users can use the
 one-command installer without Rust.
+
+A source build has no installed helper. It runs the same helper script, which
+is embedded in the binary, through `sudo` when its credentials are cached (run
+`sudo -v` first) or through `pkexec`, which asks for the administrator
+password.
 
 By default, engagement evidence is written under
 `~/.local/share/wifistriker/engagements`. To use another private location:
@@ -157,15 +175,36 @@ The numbered tabs are also keyboard shortcuts:
 | Step | Purpose | Main controls |
 |---|---|---|
 | `1` Authorize | Record operator and approval | `Tab`, `Space`, `Enter` |
-| `2` Adapter | Inspect and select the dedicated adapter | `R`, `↑/↓`, `Enter` |
+| `2` Adapter | Inspect and select the dedicated adapter | `R`, `↑/↓`, `Enter`; `X` restores the highlighted adapter to managed mode |
 | `3` Discover | Run a bounded passive AP sweep | `S`, `+/-`, `↑/↓`, `Enter` |
-| `4` Capture | Wait passively for a natural handshake | `C`/`Enter`, `+/-` |
-| `5` Audit | Download a managed wordlist and test offline | `↑/↓`, `Enter`; `D` caches, `M` uses a manual path |
-| `6` Report | Generate evidence and restore adapter | `G`, `X` |
+| `4` Capture | Wait passively for a natural handshake | `C`/`Enter`, `+/-`; `V` validates the capture |
+| `5` Audit | Download a managed wordlist and test offline | `↑/↓`, `Enter`; `D` caches, `M` uses a manual path, `L` selects the latest capture, `V` validates it |
+| `6` Report | Generate evidence and restore adapter | `G`/`Enter` writes Markdown, `P` exports a PDF, `X` restores the adapter |
 
-Use `←/→` to change tabs and `Q` to quit safely. The application refuses to
-quit while a bounded scan/capture/audit task is still running, preventing an
-orphaned background capture process.
+Use `←/→` to change tabs and `Q` or `Ctrl+C` to quit.
+
+The capture and the audit result in the engagement record belong to the
+selected network. Selecting another network on the Discover step takes them out
+of the record and the reports; the recorded files and the event history stay.
+When an audit result is on record, the selection asks for a second `Enter`, so
+generate the report for a network before moving on to the next one.
+
+While a scan, capture, audit or download is running:
+
+- `Esc` twice within five seconds stops it. A stopped scan or capture keeps
+  what it recorded, and a stopped download resumes the next time. A stopped
+  capture is still checked for a handshake; `Esc` twice again stops that check.
+- `Q` twice within five seconds stops it, restores the adapter and quits.
+
+If the program receives `SIGINT` or `SIGTERM`, or its terminal is closed, it
+closes the interface, stops the running task (waiting up to 90 seconds for it),
+restores the adapter and exits with status 130, 143 or 129. A second `SIGINT`
+or `SIGTERM` sent two seconds or more after the first makes it leave at once,
+without waiting.
+
+If the program leaves that way, or is killed outright, the adapter can stay in
+monitor mode. Start WiFiStriker again and press `X` on the Adapter step to
+restore it.
 
 ## Managed wordlists
 
@@ -188,13 +227,17 @@ sources, sizes, digests, and license notes.
 Each engagement gets a separate directory:
 
 ```text
-engagements/<timestamp-id-scope>/
+engagements/<timestamp>-<id>-<authorization-reference>/
 ├── engagement.json        # authorization, scope, state, event history
 ├── scan-...-01.csv        # passive discovery output
 ├── capture-...-01.cap     # packet capture; treat as sensitive
 ├── capture-...-01.csv
-└── assessment-report.md   # assessment evidence report
+├── assessment-report.md   # assessment evidence report
+└── assessment-report.pdf  # the same report as a PDF, when exported
 ```
+
+`engagement.json` and both reports contain the recovered passphrase when one
+was found.
 
 Packet captures can contain identifiers and network traffic. Retain, transfer,
 and delete them according to the written engagement agreement.
@@ -205,18 +248,27 @@ and delete them according to the written engagement agreement.
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
-shellcheck install.sh scripts/test-installer.sh
+shellcheck install.sh packaging/wifistriker-privileged \
+  scripts/test-installer.sh scripts/test-helper.sh
+bash scripts/test-helper.sh
 bash scripts/test-installer.sh
 ```
 
-The main modules are deliberately small and auditable:
+`scripts/test-helper.sh` runs the privileged helper against stand-in wireless
+tools. It needs root, passwordless `sudo`, or `bwrap`, and never touches the
+host's network stack.
 
+The main modules:
+
+- `main.rs` — terminal setup, keyboard input, and signal handling
 - `app.rs` — event-driven workflow state and background tasks
 - `ui.rs` — Ratatui rendering only
 - `workflow.rs` — bounded system operations
 - `command.rs` — shell-free process execution
 - `parser.rs` — `iw`, airodump, and Aircrack parsing/sanitization
-- `store.rs` / `report.rs` — private state and assessment evidence
+- `store.rs` / `report.rs` / `pdf.rs` — private state and assessment evidence
+- `wordlists.rs` — the managed dictionary catalog and its downloads
+- `packaging/wifistriker-privileged` — the root helper, a POSIX shell script
 
 ## Limitations
 
