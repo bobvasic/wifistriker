@@ -1,0 +1,10 @@
+Reading packets, please wait...
+Opening wpa.cap
+[0KRead 13 packets.
+
+0 potential targets
+
+No matching network found - check your bssid.
+
+
+Quitting aircrack-ng...

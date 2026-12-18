@@ -1,6 +1,6 @@
 # Managed wordlists
 
-WiFiStriker 0.2.0 provides a curated catalog of five useful password candidate
+WiFiStriker provides a curated catalog of five useful password candidate
 lists for authorized WPA/WPA2-Personal offline audits. The catalog is a
 practical default set rather than an objective global ranking.
 
@@ -12,9 +12,18 @@ practical default set rather than an objective global ranking.
 | Kali RockYou | 14.3M | 51 MiB | 133 MiB | Kali package redistribution |
 | CrackStation Human Only | about 64M | 246 MiB | 684 MiB | CC BY-SA 3.0 |
 
-The application downloads only the selected entry. A `.part` file makes the
-download resumable. Before the file becomes available to the audit workflow,
-WiFiStriker calculates SHA-256 and compares it with the pinned digest below.
+The application downloads only the selected entry, over HTTPS. A `.part` file
+makes the download resumable: a download that was stopped, or that stalled
+below 1 KiB per second for a minute, continues from where it ended the next
+time. What was received is discarded only when the server refuses to continue
+it; the download then starts over. A `.part` file that is already complete is
+verified and used without asking the server again. Before the file becomes
+available to the audit workflow, WiFiStriker calculates SHA-256 and compares it
+with the pinned digest below.
+
+The engagement record holds the SHA-256 of the dictionary file that an audit
+used. It names a managed list only when that file matches the pinned digest;
+any other file is recorded under its own file name.
 Cached files live in `~/.local/share/wifistriker/wordlists` by default. The
 directory uses mode `0700` and downloaded files use mode `0600`.
 

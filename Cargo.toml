@@ -1,7 +1,8 @@
 [package]
 name = "wifistriker"
-version = "1.1.4"
+version = "1.2.0"
 edition = "2024"
+rust-version = "1.89"
 description = "Authorization-first terminal workflow for repeatable Wi-Fi security assessments"
 license = "MIT"
 repository = "https://github.com/bobvasic/wifistriker"
@@ -15,12 +16,14 @@ crossterm = "0.29"
 csv = "1.4"
 dirs = "6.0"
 flate2 = "1.1"
-printpdf = { version = "0.7", default-features = false }
+printpdf = { version = "0.13.4", default-features = false }
 ratatui = "0.30.0"
 regex = "1.12"
+rustix = { version = "1.1", features = ["event"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+signal-hook = "0.3.18"
 tempfile = "3.24"
 textwrap = "0.16"
 uuid = { version = "1.20", features = ["v4"] }

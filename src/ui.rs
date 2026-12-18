@@ -1,12 +1,13 @@
-use crate::app::{App, Tab};
+use crate::app::{App, Tab, TaskKind};
+use crate::report::{audit_summary, has_audit_record};
 use crate::wordlists::TOP_WORDLISTS;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, Gauge, List, ListItem, Padding, Paragraph, Row, Table,
-    TableState, Tabs, Wrap,
+    Block, BorderType, Borders, Cell, Clear, Gauge, Padding, Paragraph, Row, Table, TableState,
+    Tabs, Wrap,
 };
 
 const BG: Color = Color::Rgb(7, 17, 15);
@@ -136,8 +137,10 @@ fn render_brand(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let title = Text::from(title_lines);
     frame.render_widget(Paragraph::new(title).block(bordered("CONSOLE")), columns[0]);
 
-    let (badge_text, badge_color) = if app.task_running {
-        (format!("●  {}", app.task_label.to_ascii_uppercase()), AMBER)
+    let (badge_text, badge_color) = if let Some(kind) = app.task_kind {
+        (format!("●  {}", kind.badge()), AMBER)
+    } else if app.monitor_interface().is_some() {
+        ("◉  MONITOR MODE".to_owned(), AMBER)
     } else {
         ("◉  SAFE MODE".to_owned(), GREEN)
     };
@@ -321,13 +324,13 @@ fn render_adapter(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ])
         .split(area);
     frame.render_widget(
-        Paragraph::new("R refreshes adapters · ↑/↓ selects · Enter confirms. Active/default-route interfaces are blocked.")
+        Paragraph::new("R refresh · ↑/↓ select · Enter confirm · X restore managed mode · adapters with a live link are blocked")
             .style(Style::default().fg(MUTED))
             .block(bordered("CONNECTIVITY PROTECTION")),
         chunks[0],
     );
     if app.task_running {
-        render_task_panel(frame, chunks[1], app, "ADAPTER OPERATION — IN PROGRESS");
+        render_task_panel(frame, chunks[1], app);
         frame.render_widget(status_line(app), chunks[2]);
         return;
     }
@@ -402,14 +405,7 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
         chunks[0],
     );
     if app.task_running {
-        let title = if app.task_label.to_ascii_lowercase().contains("discover")
-            || app.task_label.to_ascii_lowercase().contains("scan")
-        {
-            "PASSIVE DISCOVERY — IN PROGRESS"
-        } else {
-            "OPERATION IN PROGRESS"
-        };
-        render_task_panel(frame, chunks[1], app, title);
+        render_task_panel(frame, chunks[1], app);
     } else {
         let rows = app.access_points.iter().map(|ap| {
             Row::new(vec![
@@ -448,6 +444,39 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(status_line(app), chunks[2]);
 }
 
+/// The verdict on the selected capture: a label, its colour and the detail.
+fn validation_state(app: &App) -> (&'static str, Color, &str) {
+    let engagement = app.engagement.as_ref();
+    let detail = engagement
+        .and_then(|e| e.capture_validation_message.as_deref())
+        .unwrap_or("Not validated");
+    let (label, color) = match engagement.and_then(|e| e.capture_handshake_validated) {
+        Some(true) => ("HANDSHAKE MATERIAL PRESENT", GREEN),
+        Some(false) => ("NO HANDSHAKE MATERIAL", AMBER),
+        // Not checked yet, or the check could not decide.
+        None => ("NOT CONFIRMED", MUTED),
+    };
+    (label, color, detail)
+}
+
+fn capture_meta(app: &App) -> String {
+    app.engagement
+        .as_ref()
+        .map(|e| {
+            let size = e
+                .capture_bytes
+                .map(|b| format!("{b} bytes"))
+                .unwrap_or_else(|| "size unknown".into());
+            let hash = e
+                .capture_sha256
+                .as_deref()
+                .map(|h| h.get(..12).unwrap_or(h))
+                .unwrap_or("no hash");
+            format!("{size} · sha256 {hash}")
+        })
+        .unwrap_or_else(|| "No capture metadata".into())
+}
+
 fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let selected = app
         .engagement
@@ -464,36 +493,8 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
             )
         })
         .unwrap_or_else(|| "No target selected".into());
-    let validation = app
-        .engagement
-        .as_ref()
-        .and_then(|e| e.capture_validation_message.as_deref())
-        .unwrap_or("Not validated");
-    let validation_state = match app
-        .engagement
-        .as_ref()
-        .and_then(|e| e.capture_handshake_validated)
-    {
-        Some(true) => ("HANDSHAKE DETECTED", GREEN),
-        Some(false) => ("NO HANDSHAKE DETECTED", AMBER),
-        None => ("NOT VALIDATED", MUTED),
-    };
-    let capture_meta = app
-        .engagement
-        .as_ref()
-        .map(|e| {
-            let size = e
-                .capture_bytes
-                .map(|b| format!("{b} bytes"))
-                .unwrap_or_else(|| "size unknown".into());
-            let hash = e
-                .capture_sha256
-                .as_deref()
-                .map(|h| h.get(..12).unwrap_or(h))
-                .unwrap_or("no hash");
-            format!("{size} · sha256 {hash}")
-        })
-        .unwrap_or_else(|| "No capture metadata".into());
+    let (validation_label, validation_color, validation) = validation_state(app);
+    let capture_meta = capture_meta(app);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -506,11 +507,14 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from(format!("Capture window: {} seconds", app.capture_duration)),
+        Line::from(format!(
+            "Capture window: up to {} s · ends early on a handshake or PMKID",
+            app.capture_duration
+        )),
         Line::from("+/- adjusts by 60 seconds · C/Enter starts · V validates capture"),
         Line::from(""),
         Line::from(Span::styled(
-            "Receiver-only: waits for a natural WPA handshake/EAPOL. No deauthentication, no injection.",
+            "Receiver-only: waits for a natural WPA handshake. No deauthentication, no injection.",
             Style::default().fg(AMBER),
         )),
         Line::from(""),
@@ -526,9 +530,9 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(vec![
             Span::styled("Validation: ", Style::default().fg(MUTED)),
             Span::styled(
-                validation_state.0,
+                validation_label,
                 Style::default()
-                    .fg(validation_state.1)
+                    .fg(validation_color)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" — {validation}"), Style::default().fg(TEXT)),
@@ -545,7 +549,7 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .block(bordered("PASSIVE HANDSHAKE CAPTURE")),
             body[0],
         );
-        render_task_panel(frame, body[1], app, "HANDSHAKE CAPTURE — IN PROGRESS");
+        render_task_panel(frame, body[1], app);
     } else {
         frame.render_widget(
             Paragraph::new(content)
@@ -562,36 +566,8 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
         render_manual_audit(frame, area, app);
         return;
     }
-    let validation = app
-        .engagement
-        .as_ref()
-        .and_then(|e| e.capture_validation_message.as_deref())
-        .unwrap_or("Not validated");
-    let validation_state = match app
-        .engagement
-        .as_ref()
-        .and_then(|e| e.capture_handshake_validated)
-    {
-        Some(true) => ("HANDSHAKE DETECTED", GREEN),
-        Some(false) => ("NO HANDSHAKE DETECTED", AMBER),
-        None => ("NOT VALIDATED", MUTED),
-    };
-    let capture_meta = app
-        .engagement
-        .as_ref()
-        .map(|e| {
-            let size = e
-                .capture_bytes
-                .map(|b| format!("{b} bytes"))
-                .unwrap_or_else(|| "size unknown".into());
-            let hash = e
-                .capture_sha256
-                .as_deref()
-                .map(|h| h.get(..12).unwrap_or(h))
-                .unwrap_or("no hash");
-            format!("{size} · sha256 {hash}")
-        })
-        .unwrap_or_else(|| "No capture metadata".into());
+    let (validation_label, validation_color, validation) = validation_state(app);
+    let capture_meta = capture_meta(app);
 
     if app.task_running {
         let chunks = Layout::default()
@@ -614,9 +590,9 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Line::from(vec![
                 Span::styled("Validation: ", Style::default().fg(MUTED)),
                 Span::styled(
-                    validation_state.0,
+                    validation_label,
                     Style::default()
-                        .fg(validation_state.1)
+                        .fg(validation_color)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!(" — {validation}"), Style::default().fg(TEXT)),
@@ -628,7 +604,7 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .block(bordered("CAPTURE")),
             chunks[0],
         );
-        render_task_panel(frame, chunks[1], app, "AUDIT — IN PROGRESS");
+        render_task_panel(frame, chunks[1], app);
         frame.render_widget(status_line(app), chunks[2]);
         return;
     }
@@ -653,9 +629,9 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(capture_meta, Style::default().fg(MUTED)),
             Span::styled("  ·  ", Style::default().fg(LINE)),
             Span::styled(
-                validation_state.0,
+                validation_label,
                 Style::default()
-                    .fg(validation_state.1)
+                    .fg(validation_color)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -666,20 +642,19 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .block(bordered("CAPTURE")),
         chunks[0],
     );
-    let rows = TOP_WORDLISTS.iter().map(|spec| {
-        Row::new(vec![
-            Cell::from(spec.name),
-            Cell::from(spec.candidates),
-            Cell::from(spec.download_size()),
-            Cell::from(spec.expanded_size()),
-            Cell::from(spec.license),
-            Cell::from(if spec.local_path(&app.store).is_file() {
-                "cached"
-            } else {
-                "download"
-            }),
-        ])
-    });
+    let rows = TOP_WORDLISTS
+        .iter()
+        .zip(app.wordlist_cached)
+        .map(|(spec, cached)| {
+            Row::new(vec![
+                Cell::from(spec.name),
+                Cell::from(spec.candidates),
+                Cell::from(spec.download_size()),
+                Cell::from(spec.expanded_size()),
+                Cell::from(spec.license),
+                Cell::from(if cached { "cached" } else { "download" }),
+            ])
+        });
     let table = Table::new(
         rows,
         [
@@ -717,7 +692,7 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Style::default().fg(GREEN),
             )),
             Line::from(Span::styled(
-                "Recovered passphrase is shown to the operator and included in the engagement evidence/report.",
+                "A recovered passphrase is shown on screen and stored in engagement.json and in the reports you generate.",
                 Style::default().fg(AMBER),
             )),
         ])
@@ -757,7 +732,7 @@ fn render_manual_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
     frame.render_widget(
         Paragraph::new(
-            "Supports plain .txt and compressed .gz lists. Compressed candidates are expanded into a private 0600 file and deleted immediately after the audit. Recovered credentials are shown to the operator and recorded in the engagement evidence/report for authorized remediation.",
+            "Supports plain .txt and compressed .gz lists. Compressed candidates are expanded into a private 0600 file and deleted immediately after the audit. A recovered passphrase is shown on screen and stored in engagement.json and in the reports you generate, for authorized remediation.",
         )
         .style(Style::default().fg(MUTED))
         .wrap(Wrap { trim: true })
@@ -768,42 +743,42 @@ fn render_manual_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn render_report(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let engagement = app.engagement.as_ref();
-    let items = vec![
-        ListItem::new(format!(
+    let lines = vec![
+        Line::from(format!(
             "Engagement  {}",
             engagement
                 .map(|item| item.engagement_id.as_str())
                 .unwrap_or("—")
         )),
-        ListItem::new(format!(
+        Line::from(format!(
             "Target      {}",
             engagement
                 .and_then(|item| item.target_essid.as_deref())
                 .unwrap_or("—")
         )),
-        ListItem::new(format!(
+        Line::from(format!(
             "Audit       {}",
-            match engagement.and_then(|item| item.audit_recovered) {
-                Some(true) => "Recovered · credential recorded for operator",
-                Some(false) => "Not recovered with supplied dictionary",
-                None => "Not run",
-            }
+            engagement.map_or_else(|| "Not run".to_owned(), audit_summary)
         )),
-        ListItem::new(""),
-        ListItem::new(if engagement.is_some_and(|e| e.audit_recovered.is_some()) {
+        Line::from(""),
+        Line::from(if engagement.is_some_and(has_audit_record) {
             "Create a PDF assessment report? Press P to save, or Q to finish."
         } else {
-            "PDF export becomes available after the audit."
+            "PDF export becomes available after an audit has run."
         }),
-        ListItem::new(
-            "Enter or G generates a Markdown evidence report (includes recovered credential when present).",
+        Line::from(
+            "Enter or G generates a Markdown evidence report (includes a recovered passphrase when present).",
         ),
-        ListItem::new("X restores the adapter to managed mode now."),
-        ListItem::new("Q exits and automatically restores an active monitor adapter."),
+        Line::from(match app.monitor_interface() {
+            Some(interface) => format!("X restores {interface} to managed mode now."),
+            None => "No adapter is in monitor mode.".to_owned(),
+        }),
+        Line::from("Q exits and automatically restores an adapter left in monitor mode."),
     ];
     frame.render_widget(
-        List::new(items)
+        Paragraph::new(lines)
             .style(Style::default().fg(TEXT))
+            .wrap(Wrap { trim: false })
             .block(bordered("ASSESSMENT EVIDENCE PACKAGE")),
         area,
     );
@@ -1073,20 +1048,25 @@ fn generic_art(tick: usize) -> Vec<Line<'static>> {
 
 fn task_art(app: &App) -> Vec<Line<'static>> {
     let t = tick(app);
-    let label = app.task_label.to_ascii_lowercase();
-    if label.contains("scan") || label.contains("discover") {
-        scan_art(t)
-    } else if label.contains("capture") || label.contains("handshake") {
-        capture_art(t)
-    } else {
-        generic_art(t)
+    match app.task_kind {
+        Some(TaskKind::Scan) => scan_art(t),
+        Some(TaskKind::Capture) => capture_art(t),
+        _ => generic_art(t),
     }
 }
 
-fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'static str) {
+fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let title = app
+        .task_kind
+        .map_or("OPERATION IN PROGRESS", TaskKind::title);
+    let stop_hint = if app.task_kind.is_some_and(TaskKind::stoppable) {
+        " · Esc twice stops"
+    } else {
+        ""
+    };
     let block = Block::default()
         .title(Span::styled(
-            format!(" {title} "),
+            format!(" {title}{stop_hint} "),
             Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -1103,7 +1083,7 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'stat
                     format!("{} ", spinner(tick(app))),
                     Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(app.task_detail.clone(), Style::default().fg(AMBER)),
+                Span::styled(app.task_live_detail(), Style::default().fg(AMBER)),
             ]))
             .wrap(Wrap { trim: true }),
             inner,
@@ -1129,26 +1109,28 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'stat
 
     let elapsed = app.task_elapsed_secs();
     let stage = app.task_phase().to_ascii_uppercase();
-    let eta = app
-        .task_eta_secs()
-        .map(|s| format!("ETA ~{s}s"))
-        .unwrap_or_else(|| "ETA calculating".to_owned());
+    let mut stage_line = vec![
+        Span::styled(
+            format!("{}  ", spinner(tick(app))),
+            Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            stage,
+            Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ".to_owned(), Style::default().fg(CRIMSON)),
+        Span::styled(format!("elapsed {elapsed}s"), Style::default().fg(MUTED)),
+    ];
+    let time_left = app.task_time_left();
+    if !time_left.is_empty() {
+        stage_line.push(Span::styled(
+            "  ·  ".to_owned(),
+            Style::default().fg(CRIMSON),
+        ));
+        stage_line.push(Span::styled(time_left, Style::default().fg(MUTED)));
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("{}  ", spinner(tick(app))),
-                Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                stage,
-                Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ·  ".to_owned(), Style::default().fg(CRIMSON)),
-            Span::styled(format!("elapsed {elapsed}s"), Style::default().fg(MUTED)),
-            Span::styled("  ·  ".to_owned(), Style::default().fg(CRIMSON)),
-            Span::styled(eta, Style::default().fg(MUTED)),
-        ]))
-        .alignment(Alignment::Center),
+        Paragraph::new(Line::from(stage_line)).alignment(Alignment::Center),
         chunks[1],
     );
 
@@ -1161,26 +1143,28 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App, title: &'stat
         chunks[2],
     );
 
+    let label = Span::styled(app.task_progress_label(), Style::default().fg(WHITE));
     if let Some(ratio) = app.task_progress_ratio() {
-        let label = format!("{:.0}% of planned window", ratio * 100.0);
         frame.render_widget(
             Gauge::default()
                 .gauge_style(Style::default().fg(CRIMSON).bg(PANEL_2))
-                .label(Span::styled(label, Style::default().fg(WHITE)))
+                .label(label)
                 .ratio(ratio.clamp(0.0, 1.0)),
             chunks[3],
         );
     } else {
+        // Nothing measures this task's progress: show that it is alive.
         let pulse = ((tick(app) % 24) as f64) / 24.0;
         frame.render_widget(
             Gauge::default()
                 .gauge_style(Style::default().fg(AMBER).bg(PANEL_2))
-                .label(Span::styled("working…", Style::default().fg(WHITE)))
+                .label(label)
                 .ratio(pulse),
             chunks[3],
         );
     }
 }
+
 fn status_line(app: &App) -> Paragraph<'_> {
     let color = if app.status.starts_with("ERROR") {
         RED
@@ -1191,12 +1175,10 @@ fn status_line(app: &App) -> Paragraph<'_> {
     };
     let status = if app.task_running {
         let elapsed = app.task_elapsed_secs();
-        let eta = app
-            .task_eta_secs()
-            .map(|s| format!(" · ETA ~{s}s"))
-            .unwrap_or_default();
+        let time_left = app.task_time_left();
+        let separator = if time_left.is_empty() { "" } else { " · " };
         format!(
-            "{} {}  ·  elapsed {elapsed}s{eta}",
+            "{} {}  ·  elapsed {elapsed}s{separator}{time_left}",
             spinner(tick(app)),
             app.status
         )
@@ -1205,6 +1187,7 @@ fn status_line(app: &App) -> Paragraph<'_> {
     };
     Paragraph::new(status)
         .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true })
         .style(Style::default().fg(color).add_modifier(Modifier::BOLD))
 }
 
@@ -1224,20 +1207,25 @@ fn render_log(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let help = match app.tab {
-        Tab::Authorize => {
+    let help = match (app.task_kind, app.tab) {
+        (Some(kind), _) if kind.stoppable() => "Esc twice stops the running task",
+        (Some(_), _) => "This step ends on its own in a moment",
+        (None, Tab::Authorize) => {
             "Type to fill  Tab/↓ next  Space confirm  Enter continue (use ←/→/1–6 after leaving field)"
         }
-        Tab::Adapter => "R refresh  ↑↓ select  Enter confirm",
-        Tab::Discover => "S scan  +/- duration  ↑↓ select  Enter target",
-        Tab::Capture => "C/Enter capture  V validate  +/- duration",
-        Tab::Audit => "V validate  L latest  ↑↓ select  D download  Enter audit  M manual",
-        Tab::Report => "P PDF  G Markdown  X restore",
+        (None, Tab::Adapter) => "R refresh  ↑↓ select  Enter confirm  X restore",
+        (None, Tab::Discover) => "S scan  +/- duration  ↑↓ select  Enter target",
+        (None, Tab::Capture) => "C/Enter capture  V validate  +/- duration",
+        (None, Tab::Audit) => "V validate  L latest  ↑↓ select  D download  Enter audit  M manual",
+        (None, Tab::Report) => "P PDF  G Markdown  X restore",
     };
-    let content = if area.width < 100 {
-        format!("  {help}  │  1–6  Q quit")
-    } else {
-        format!("  {help}    │    1–6 steps  ←/→ tabs  Q quit safely")
+    let content = match (area.width < 100, app.task_running) {
+        (true, false) => format!("  {help}  │  1–6  Q quit"),
+        (true, true) => format!("  {help}  │  1–6  Q twice: stop + quit"),
+        (false, false) => format!("  {help}    │    1–6 steps  ←/→ tabs  Q quit safely"),
+        (false, true) => {
+            format!("  {help}    │    1–6 steps  ←/→ tabs  Q twice stops the task and quits")
+        }
     };
     frame.render_widget(
         Paragraph::new(content).style(Style::default().fg(MUTED).bg(PANEL_2)),
@@ -1260,10 +1248,10 @@ fn render_secret(frame: &mut Frame<'_>, area: Rect, secret: &str) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Visible to authorized operator · recorded in engagement evidence for remediation",
+            "Stored in engagement.json and in the reports you generate",
             Style::default().fg(MUTED),
         )),
-        Line::from("Y copies to clipboard · Enter/Esc clears it from memory"),
+        Line::from("Y copies to clipboard · Enter/Esc hides it from the screen"),
     ];
     frame.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center).block(
@@ -1293,8 +1281,137 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::RecoveredSecret;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use std::time::{Duration, Instant};
+
+    fn rendered(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn every_step_renders_while_a_task_runs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let system = crate::workflow::stubs::install(temporary.path());
+        std::fs::write(temporary.path().join("state/wait"), "").unwrap();
+        let mut app = App::with_system(Some(temporary.path().join("data")), system).unwrap();
+        let mut engagement = app.store.create("Operator", "SOW-42").unwrap();
+        engagement.interface = Some("wlan-test".to_owned());
+        app.engagement = Some(engagement);
+        app.tab = Tab::Discover;
+        app.handle_key(key(KeyCode::Char('s')));
+        assert!(app.task_running);
+
+        for tab in Tab::ALL {
+            app.tab = tab;
+            for (width, height) in [(80, 24), (120, 40)] {
+                let screen = rendered(&app, width, height);
+                assert!(
+                    screen.contains("PASSIVE DISCOVERY"),
+                    "{tab:?} at {width}x{height}"
+                );
+                assert!(
+                    screen.contains("Esc twice stops"),
+                    "{tab:?} at {width}x{height}"
+                );
+            }
+        }
+        app.tab = Tab::Discover;
+        let screen = rendered(&app, 120, 40);
+        assert!(screen.contains("PASSIVE DISCOVERY — IN PROGRESS · Esc twice stops"));
+        assert!(screen.contains("Q twice stops the task and quits"));
+
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while app.task_running {
+            app.poll_tasks();
+            assert!(Instant::now() < deadline, "the scan did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let screen = rendered(&app, 120, 40);
+        assert!(!screen.contains("IN PROGRESS"));
+        assert!(app.shutdown(|_| {}).is_empty());
+    }
+
+    #[test]
+    fn the_passphrase_popup_says_what_dismissing_does() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        app.secret = Some(RecoveredSecret("biscotte".to_owned()));
+        for (width, height) in [(80, 24), (120, 40)] {
+            let screen = rendered(&app, width, height);
+            assert!(screen.contains("biscotte"));
+            assert!(screen.contains("hides it from the screen"));
+            assert!(screen.contains("Stored in engagement.json"));
+            assert!(!screen.contains("clears it from memory"));
+        }
+    }
+
+    #[test]
+    fn the_capture_verdict_has_three_states() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        let mut engagement = app.store.create("Operator", "SOW-42").unwrap();
+        for tab in [Tab::Capture, Tab::Audit] {
+            app.tab = tab;
+            engagement.capture_handshake_validated = None;
+            engagement.capture_validation_message = None;
+            app.engagement = Some(engagement.clone());
+            let screen = rendered(&app, 120, 40);
+            assert!(screen.contains("NOT CONFIRMED"), "{tab:?}");
+            assert!(!screen.contains("NO HANDSHAKE"), "{tab:?}");
+
+            engagement.capture_handshake_validated = Some(true);
+            app.engagement = Some(engagement.clone());
+            assert!(
+                rendered(&app, 120, 40).contains("HANDSHAKE MATERIAL PRESENT"),
+                "{tab:?}"
+            );
+
+            engagement.capture_handshake_validated = Some(false);
+            app.engagement = Some(engagement.clone());
+            assert!(
+                rendered(&app, 120, 40).contains("NO HANDSHAKE MATERIAL"),
+                "{tab:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_report_step_offers_the_pdf_once_an_audit_is_on_record() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        let mut engagement = app.store.create("Operator", "SOW-42").unwrap();
+        app.tab = Tab::Report;
+        app.engagement = Some(engagement.clone());
+        let screen = rendered(&app, 120, 40);
+        assert!(screen.contains("PDF export becomes available after an audit has run."));
+        assert!(screen.contains("Audit       Not run"));
+        assert!(screen.contains("No adapter is in monitor mode."));
+
+        // An audit that was stopped is on record too, and says so.
+        engagement.audit_outcome =
+            Some("Audit stopped by the operator after 12 candidates.".to_owned());
+        app.engagement = Some(engagement);
+        let screen = rendered(&app, 120, 40);
+        assert!(screen.contains("Press P to save"));
+        assert!(screen.contains("Audit       Audit stopped by the operator after 12 candidates."));
+    }
 
     #[test]
     fn renders_standard_and_large_terminals() {

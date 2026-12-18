@@ -1,0 +1,20 @@
+Reading packets, please wait...
+Opening multi.cap
+[0KRead 7 packets.
+
+   #  BSSID              ESSID                     Encryption
+
+   1  00:12:BF:77:16:2D  WLAN-771698               WPA (0 handshake, with PMKID)
+   2  00:14:6C:7E:40:80  Harkonen                  WPA (1 handshake)
+
+Index number of target network ? 
+Reading packets, please wait...
+Opening multi.cap
+[0KRead 7 packets.
+
+0 potential targets
+
+No matching network found - check your bssid.
+
+
+Quitting aircrack-ng...

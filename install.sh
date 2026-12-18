@@ -2,6 +2,8 @@
 set -eu
 
 REPOSITORY="bobvasic/wifistriker"
+# The workflow that builds and attests release archives.
+SIGNER_WORKFLOW="$REPOSITORY/.github/workflows/release.yml"
 PREFIX=${WIFISTRIKER_PREFIX:-/usr/local}
 RELEASE=${WIFISTRIKER_VERSION:-latest}
 SKIP_DEPENDENCIES=${WIFISTRIKER_SKIP_DEPENDENCIES:-0}
@@ -9,6 +11,7 @@ ARCH_OVERRIDE=${WIFISTRIKER_ARCH:-}
 BASE_URL_OVERRIDE=${WIFISTRIKER_RELEASE_BASE_URL:-}
 ALLOW_INSECURE=${WIFISTRIKER_ALLOW_INSECURE:-0}
 PRIVILEGE_SETUP=${WIFISTRIKER_PRIVILEGE_SETUP:-auto}
+ATTESTATION=${WIFISTRIKER_ATTESTATION:-auto}
 UNINSTALL=0
 
 say() {
@@ -27,18 +30,26 @@ WiFiStriker installer
 Usage: install.sh [options]
 
 Options:
-  --prefix PATH         Installation prefix (default: /usr/local)
-  --release VERSION     Release tag such as v0.1.0 (default: latest)
-  --skip-dependencies   Do not install missing host utilities
-  --no-privilege-setup  Do not configure the scoped passwordless helper
-  --uninstall           Remove the application, launcher, and icon
-  -h, --help            Show this help
+  --prefix PATH           Installation prefix (default: /usr/local)
+  --release VERSION       Release tag such as v1.2.0 (default: latest)
+  --skip-dependencies     Do not install missing host utilities
+  --no-privilege-setup    Do not configure the scoped passwordless helper
+  --require-attestation   Stop unless the archive's build provenance is verified
+  --no-attestation        Do not check build provenance
+  --uninstall             Remove the application, launcher, and icon
+  -h, --help              Show this help
+
+Build provenance: when the GitHub CLI (gh) is installed and signed in, the
+installer checks that the release archive was built by this project's release
+workflow, and stops if that check fails. Without gh it says that the check was
+not made and continues, unless --require-attestation is given.
 
 Environment equivalents:
   WIFISTRIKER_PREFIX
   WIFISTRIKER_VERSION
   WIFISTRIKER_SKIP_DEPENDENCIES=1
   WIFISTRIKER_PRIVILEGE_SETUP=0
+  WIFISTRIKER_ATTESTATION=auto|require|skip
 EOF
 }
 
@@ -60,6 +71,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-privilege-setup)
             PRIVILEGE_SETUP=0
+            shift
+            ;;
+        --require-attestation)
+            ATTESTATION=require
+            shift
+            ;;
+        --no-attestation)
+            ATTESTATION=skip
             shift
             ;;
         --uninstall)
@@ -89,6 +108,10 @@ esac
 case "$SKIP_DEPENDENCIES:$ALLOW_INSECURE" in
     0:0|0:1|1:0|1:1) ;;
     *) fail "installer boolean environment values must be 0 or 1" ;;
+esac
+case "$ATTESTATION" in
+    auto|require|skip) ;;
+    *) fail "WIFISTRIKER_ATTESTATION must be auto, require, or skip" ;;
 esac
 case "$PRIVILEGE_SETUP" in
     auto)
@@ -208,9 +231,18 @@ download() {
     source_url=$1
     destination=$2
     if command -v curl >/dev/null 2>&1; then
-        curl --fail --location --silent --show-error --retry 3 \
-            --output "$destination" "$source_url"
+        if [ "$ALLOW_INSECURE" -eq 1 ]; then
+            curl --fail --location --silent --show-error --retry 3 \
+                --output "$destination" "$source_url"
+        else
+            # A redirect must not leave HTTPS either.
+            curl --fail --location --silent --show-error --retry 3 \
+                --proto '=https' --proto-redir '=https' --tlsv1.2 \
+                --output "$destination" "$source_url"
+        fi
     elif command -v wget >/dev/null 2>&1; then
+        # wget cannot hold redirects to one protocol; the release URL itself
+        # was checked to be HTTPS.
         wget --quiet --tries=3 --output-document="$destination" "$source_url"
     else
         fail "curl or wget is required"
@@ -228,6 +260,86 @@ verify_checksum() {
     fi
 }
 
+# Releases before 1.2.0 were published without build provenance.
+predates_attestations() {
+    case "$1" in
+        v0.*|v1.0.*|v1.1.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The newest release tag as GitHub's API reports it, so that the provenance
+# check can tie the archive to that tag. Prints nothing when it cannot be asked.
+latest_release_tag() {
+    [ "$ATTESTATION" != "skip" ] || return 0
+    command -v gh >/dev/null 2>&1 || return 0
+    tag=$(gh release view --repo "$REPOSITORY" --json tagName --jq .tagName 2>/dev/null) || return 0
+    case "$tag" in
+        *[!A-Za-z0-9._-]*) return 0 ;;
+        v[0-9]*) printf '%s' "$tag" ;;
+    esac
+}
+
+provenance_not_checked() {
+    if [ "$ATTESTATION" = "require" ]; then
+        fail "build provenance is required but could not be checked: $1"
+    fi
+    say "Build provenance was NOT checked: $1."
+    say "The SHA-256 file is published beside the archive: it shows an intact download, not who built it."
+}
+
+# Checks that the archive was built by this project's release workflow, from
+# the release tag when that is known. The attestation is looked up by the
+# archive's digest, so an archive that was replaced has none.
+verify_provenance() {
+    archive=$1
+    [ "$ATTESTATION" != "skip" ] || return 0
+    if [ -n "$release_tag" ] && predates_attestations "$release_tag"; then
+        provenance_not_checked "release $release_tag was published before releases carried attestations"
+        return 0
+    fi
+    if ! command -v gh >/dev/null 2>&1; then
+        provenance_not_checked "the GitHub CLI (gh) is not installed"
+        return 0
+    fi
+    # Attestations can be verified from gh 2.49 on, and tied to a tag from
+    # gh 2.68 on. An older gh must not be mistaken for a failed check.
+    gh_usage=$(gh attestation verify --help 2>/dev/null) || gh_usage=""
+    case "$gh_usage" in
+        *--signer-workflow*) ;;
+        *)
+            provenance_not_checked "this GitHub CLI is too old to verify build provenance (2.49 or newer is needed)"
+            return 0
+            ;;
+    esac
+    set -- attestation verify "$archive" \
+        --repo "$REPOSITORY" --signer-workflow "$SIGNER_WORKFLOW"
+    verified_tag=""
+    if [ -n "$release_tag" ]; then
+        case "$gh_usage" in
+            *--source-ref*)
+                set -- "$@" --source-ref "refs/tags/$release_tag"
+                verified_tag=$release_tag
+                ;;
+        esac
+    fi
+    if verification=$(gh "$@" 2>&1); then
+        say "Build provenance verified: built by $SIGNER_WORKFLOW${verified_tag:+ from tag $verified_tag}."
+        if [ -n "$release_tag" ] && [ -z "$verified_tag" ]; then
+            say "This GitHub CLI cannot tie the check to tag $release_tag; version 2.68 or newer can."
+        fi
+        return 0
+    else
+        verification_status=$?
+    fi
+    if [ "$verification_status" -eq 4 ]; then
+        provenance_not_checked "the GitHub CLI is not signed in (run 'gh auth login')"
+        return 0
+    fi
+    printf '%s\n' "$verification" | sed 's/^/    /' >&2
+    fail "build provenance check failed: gh found no valid attestation that $SIGNER_WORKFLOW built this archive${verified_tag:+ from tag $verified_tag}. WiFiStriker was not installed. If you have another reason to trust the archive, repeat with --no-attestation."
+}
+
 install_dependencies
 
 machine=${ARCH_OVERRIDE:-$(uname -m)}
@@ -238,17 +350,23 @@ case "$machine" in
 esac
 
 artifact="wifistriker-$target.tar.gz"
+release_tag=""
+if [ "$RELEASE" != "latest" ]; then
+    case "$RELEASE" in
+        v*) release_tag=$RELEASE ;;
+        *) release_tag="v$RELEASE" ;;
+    esac
+fi
 if [ -n "$BASE_URL_OVERRIDE" ]; then
     base_url=${BASE_URL_OVERRIDE%/}
 else
-    if [ "$RELEASE" = "latest" ]; then
-        base_url="https://github.com/$REPOSITORY/releases/latest/download"
-    else
-        case "$RELEASE" in
-            v*) release_tag=$RELEASE ;;
-            *) release_tag="v$RELEASE" ;;
-        esac
+    if [ -z "$release_tag" ]; then
+        release_tag=$(latest_release_tag)
+    fi
+    if [ -n "$release_tag" ]; then
         base_url="https://github.com/$REPOSITORY/releases/download/$release_tag"
+    else
+        base_url="https://github.com/$REPOSITORY/releases/latest/download"
     fi
 fi
 case "$base_url" in
@@ -269,6 +387,7 @@ download "$base_url/$artifact.sha256" "$temporary/$artifact.sha256"
     cd "$temporary"
     verify_checksum "$artifact.sha256"
 )
+verify_provenance "$temporary/$artifact"
 tar -xzf "$temporary/$artifact" -C "$temporary"
 [ -x "$temporary/wifistriker" ] || fail "release archive does not contain the executable"
 [ -x "$temporary/wifistriker-privileged" ] || fail "release archive does not contain the privileged helper"
