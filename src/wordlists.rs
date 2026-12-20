@@ -27,6 +27,11 @@ impl WordlistSpec {
         store.wordlists_dir().join(self.filename)
     }
 
+    /// Its size once expanded, which is what an audit reads.
+    pub fn expanded(self) -> u64 {
+        self.expanded_bytes.unwrap_or(self.download_bytes)
+    }
+
     pub fn download_size(self) -> String {
         human_bytes(self.download_bytes)
     }
@@ -105,6 +110,20 @@ pub const TOP_WORDLISTS: [WordlistSpec; 5] = [
         license: "CC-BY-SA-3.0",
     },
 ];
+
+/// What the catalogue's last row stands for: every managed dictionary, tried
+/// one after another.
+pub const ALL_NAME: &str = "All five in turn";
+/// The candidates of all five. The lists overlap, so fewer are distinct.
+pub const ALL_CANDIDATES: &str = "~98M";
+
+pub fn all_download_size() -> String {
+    human_bytes(TOP_WORDLISTS.iter().map(|spec| spec.download_bytes).sum())
+}
+
+pub fn all_expanded_size() -> String {
+    human_bytes(TOP_WORDLISTS.iter().map(|spec| spec.expanded()).sum())
+}
 
 fn file_size(path: &Path) -> u64 {
     fs::metadata(path).map(|data| data.len()).unwrap_or(0)

@@ -7,8 +7,8 @@ use crate::report::{has_audit_record, write_report};
 use crate::store::EngagementStore;
 use crate::wordlists::{TOP_WORDLISTS, download_wordlist, write_catalog_attribution};
 use crate::workflow::{
-    self, CaptureSummary, MonitorState, Progress, Restoration, ScanSummary, TaskContext,
-    WordlistRecord,
+    self, AuditDictionary, CaptureSummary, MonitorState, Progress, Restoration, ScanSummary,
+    TaskContext, WordlistRecord,
 };
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -153,6 +153,9 @@ enum TaskOutcome {
     Wordlist {
         path: PathBuf,
         name: String,
+        audit_after: bool,
+    },
+    AllWordlists {
         audit_after: bool,
     },
     Restore {
@@ -898,9 +901,8 @@ impl App {
         }
         match key.code {
             KeyCode::Up => self.wordlist_index = self.wordlist_index.saturating_sub(1),
-            KeyCode::Down if self.wordlist_index + 1 < TOP_WORDLISTS.len() => {
-                self.wordlist_index += 1
-            }
+            // One row past the catalogue stands for all of it.
+            KeyCode::Down if self.wordlist_index < TOP_WORDLISTS.len() => self.wordlist_index += 1,
             KeyCode::Char('d') | KeyCode::Char('D') => self.spawn_wordlist_download(false),
             KeyCode::Char('v') | KeyCode::Char('V') => self.spawn_capture_validation(),
             KeyCode::Char('l') | KeyCode::Char('L') => self.select_latest_capture(),
@@ -941,6 +943,10 @@ impl App {
             self.fail(obstacle);
             return;
         }
+        if self.all_wordlists_selected() {
+            self.spawn_all_wordlists(audit_after);
+            return;
+        }
         let spec = TOP_WORDLISTS[self.wordlist_index];
         let detail = format!(
             "Preparing managed wordlist {}: verifying the cached copy, or downloading it and checking its SHA-256. Esc twice stops; a partial download resumes later.",
@@ -960,6 +966,89 @@ impl App {
                     name: spec.name.to_owned(),
                     audit_after,
                 })
+            },
+        );
+    }
+
+    /// Whether the row that stands for every managed dictionary is selected.
+    pub fn all_wordlists_selected(&self) -> bool {
+        self.wordlist_index >= TOP_WORDLISTS.len()
+    }
+
+    fn spawn_all_wordlists(&mut self, audit_after: bool) {
+        let count = TOP_WORDLISTS.len();
+        let detail = format!(
+            "Preparing all {count} managed dictionaries: verifying each cached copy, or downloading it and checking its SHA-256. Esc twice stops; a partial download resumes later."
+        );
+        self.spawn_task(
+            TaskKind::Wordlist,
+            &format!("Preparing all {count} managed dictionaries"),
+            detail,
+            None,
+            None,
+            move |context, _| {
+                write_catalog_attribution(&context.store)?;
+                let total = TOP_WORDLISTS
+                    .iter()
+                    .map(|spec| spec.download_bytes)
+                    .sum::<u64>() as f64;
+                let mut done = 0.0;
+                for (index, spec) in TOP_WORDLISTS.into_iter().enumerate() {
+                    let share = spec.download_bytes as f64 / total;
+                    context.progress.set_stage(
+                        format!("Dictionary {} of {count}", index + 1),
+                        done,
+                        share,
+                    );
+                    download_wordlist(context, spec)?;
+                    done += share;
+                }
+                Ok(TaskOutcome::AllWordlists { audit_after })
+            },
+        );
+    }
+
+    fn spawn_audit_all(&mut self) {
+        if !self.ready_for_task() {
+            return;
+        }
+        if let Some(obstacle) = self.audit_obstacle() {
+            self.fail(obstacle);
+            return;
+        }
+        let Some(engagement) = self.engagement.clone() else {
+            return;
+        };
+        let capture = expand_tilde(&self.capture_path);
+        let dictionaries: Vec<AuditDictionary> = TOP_WORDLISTS
+            .iter()
+            .map(|spec| AuditDictionary {
+                path: spec.local_path(&self.store),
+                record: WordlistRecord {
+                    name: Some(spec.name.to_owned()),
+                    sha256: Some(spec.sha256.to_owned()),
+                },
+                bytes: spec.expanded(),
+            })
+            .collect();
+        let detail = format!(
+            "Offline dictionary audit with aircrack-ng on this machine's CPU: capture {}, all {} managed dictionaries in turn, stopping at the first match. Esc twice stops it.",
+            capture
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("capture"),
+            dictionaries.len()
+        );
+        self.spawn_task(
+            TaskKind::Audit,
+            "Offline dictionary audit in progress",
+            detail,
+            None,
+            Some(engagement),
+            move |context, engagement| {
+                let engagement = engagement.context("no engagement is active")?;
+                workflow::audit_all(context, engagement, &capture, dictionaries)
+                    .map(TaskOutcome::Audit)
             },
         );
     }
@@ -1347,6 +1436,16 @@ impl App {
                 self.status = format!("Verified and cached {name}.");
                 if audit_after && !self.quitting {
                     self.spawn_audit();
+                }
+            }
+            TaskOutcome::AllWordlists { audit_after } => {
+                self.refresh_wordlist_cache();
+                self.status = format!(
+                    "Verified and cached all {} managed dictionaries.",
+                    TOP_WORDLISTS.len()
+                );
+                if audit_after && !self.quitting {
+                    self.spawn_audit_all();
                 }
             }
             TaskOutcome::Restore {

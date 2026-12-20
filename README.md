@@ -86,7 +86,7 @@ Supported package-manager families are Debian/Ubuntu/Kali (`apt`), Fedora/RHEL
   found, not found, or inconclusive.
 - Runs `aircrack-ng` offline against a plain or gzip-compressed dictionary.
 - Offers five managed dictionaries with resumable downloads, pinned versions,
-  and SHA-256 verification.
+  and SHA-256 verification, and can try all five in turn in one audit.
 - Shows the recovered passphrase to the authorized operator (with clipboard copy)
   and records it in `engagement.json` and in the generated reports for
   remediation. Dismissing the pop-up only hides it.
@@ -218,7 +218,11 @@ restore it.
 The Audit screen includes a curated five-list catalog: Probable WPA 204K,
 SecLists Xato 10M, Ignis 10M, Kali RockYou, and CrackStation Human Only.
 Press `Enter` to prepare the selected list and start the audit, or `D` to cache
-it without starting. WiFiStriker resumes interrupted downloads, verifies a
+it without starting. The last row, **All five in turn**, prepares every list
+and audits the capture against each in the order shown, stopping at the first
+that holds the passphrase; the report names every list that was used. The five
+lists hold about 98 million candidates between them, so on a CPU the full run
+can take many hours. WiFiStriker resumes interrupted downloads, verifies a
 pinned SHA-256 digest on every use, and caches the result under
 `~/.local/share/wifistriker/wordlists` with private permissions. The lists are
 downloaded on demand because the combined expanded data is close to 1 GiB and

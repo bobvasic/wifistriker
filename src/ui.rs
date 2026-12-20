@@ -1,6 +1,8 @@
 use crate::app::{App, Tab, TaskKind};
 use crate::report::{audit_summary, has_audit_record};
-use crate::wordlists::TOP_WORDLISTS;
+use crate::wordlists::{
+    ALL_CANDIDATES, ALL_NAME, TOP_WORDLISTS, all_download_size, all_expanded_size,
+};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
@@ -617,7 +619,7 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Min(4),
         ])
         .split(area.inner(Margin::new(1, 0)));
@@ -660,6 +662,19 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Cell::from(if cached { "cached" } else { "download" }),
             ])
         });
+    let cached = app.wordlist_cached.iter().filter(|cached| **cached).count();
+    let rows = rows.chain(std::iter::once(Row::new(vec![
+        Cell::from(ALL_NAME),
+        Cell::from(ALL_CANDIDATES),
+        Cell::from(all_download_size()),
+        Cell::from(all_expanded_size()),
+        Cell::from("as listed"),
+        Cell::from(if cached == TOP_WORDLISTS.len() {
+            "cached".to_owned()
+        } else {
+            format!("{cached}/{} cached", TOP_WORDLISTS.len())
+        }),
+    ])));
     let table = Table::new(
         rows,
         [
@@ -688,10 +703,13 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut state = TableState::default();
     state.select(Some(app.wordlist_index));
     frame.render_stateful_widget(table, chunks[1], &mut state);
-    let selected = TOP_WORDLISTS[app.wordlist_index];
+    let description = TOP_WORDLISTS.get(app.wordlist_index).map_or(
+        "Tries all five in order, stopping at the first match. Can take hours.",
+        |selected| selected.description,
+    );
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(selected.description),
+            Line::from(description),
             Line::from(Span::styled(
                 "↑/↓ select · D download/verify · Enter audit · V validate capture · L latest capture · M manual path",
                 Style::default().fg(GREEN),
@@ -1750,6 +1768,31 @@ mod tests {
             rendered(&app, width, height);
         }
         assert_eq!(clients_seen("no count here"), 0);
+    }
+
+    #[test]
+    fn the_audit_step_offers_all_dictionaries_together() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        app.tab = Tab::Audit;
+        for _ in 0..TOP_WORDLISTS.len() + 3 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(app.wordlist_index, TOP_WORDLISTS.len());
+        assert!(app.all_wordlists_selected());
+        for (width, height) in [(80, 24), (120, 40)] {
+            let screen = rendered(&app, width, height);
+            assert!(screen.contains("▶ All five in turn"), "{width}");
+            assert!(screen.contains("0/5 cached"), "{width}");
+            assert!(screen.contains("stopping at the first match"), "{width}");
+        }
+        app.handle_key(key(KeyCode::Up));
+        assert!(!app.all_wordlists_selected());
+        // Without a capture, Enter on the last row explains what is missing.
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.task_running);
+        assert!(app.status.contains("first"), "{}", app.status);
     }
 
     #[test]

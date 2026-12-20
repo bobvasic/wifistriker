@@ -73,6 +73,17 @@ pub struct ProgressState {
     pub note: String,
     /// The completed share of the work, when the task itself knows it.
     pub ratio: Option<f64>,
+    stage: Option<Stage>,
+}
+
+/// One part of a task that does several things in turn.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Stage {
+    label: String,
+    /// The share of the whole task done before this part began.
+    start: f64,
+    /// The share of the whole task this part makes up.
+    share: f64,
 }
 
 impl Progress {
@@ -80,12 +91,37 @@ impl Progress {
         lock(&self.0).note = note.into();
     }
 
+    /// Begins one part of a task made of several. Until the next part
+    /// begins, notes are shown after `label`, and ratios count within this
+    /// part's `share` of the whole.
+    pub fn set_stage(&self, label: impl Into<String>, start: f64, share: f64) {
+        *lock(&self.0) = ProgressState {
+            note: String::new(),
+            ratio: None,
+            stage: Some(Stage {
+                label: label.into(),
+                start,
+                share,
+            }),
+        };
+    }
+
     pub fn set_ratio(&self, ratio: Option<f64>) {
         lock(&self.0).ratio = ratio.map(|value| value.clamp(0.0, 1.0));
     }
 
     pub fn snapshot(&self) -> ProgressState {
-        lock(&self.0).clone()
+        let mut state = lock(&self.0).clone();
+        if let Some(stage) = state.stage.take() {
+            state.note = if state.note.is_empty() {
+                stage.label
+            } else {
+                format!("{} · {}", stage.label, state.note)
+            };
+            let done = stage.start + stage.share * state.ratio.unwrap_or(0.0);
+            state.ratio = Some(done.clamp(0.0, 1.0));
+        }
+        state
     }
 }
 
@@ -758,6 +794,107 @@ pub struct WordlistRecord {
     pub sha256: Option<String>,
 }
 
+/// One dictionary of an audit that tries several in turn.
+#[derive(Clone, Debug)]
+pub struct AuditDictionary {
+    pub path: PathBuf,
+    pub record: WordlistRecord,
+    /// Its size, by which the progress bar is shared out.
+    pub bytes: u64,
+}
+
+/// Audits the capture against each dictionary in turn and stops at the first
+/// that holds the passphrase. The engagement records the whole run: every
+/// dictionary that was used, and the candidates and time of all of them.
+pub fn audit_all(
+    context: &mut TaskContext,
+    engagement: &mut Engagement,
+    capture: &Path,
+    dictionaries: Vec<AuditDictionary>,
+) -> Result<AuditResult> {
+    let count = dictionaries.len();
+    let total_bytes = dictionaries
+        .iter()
+        .map(|dictionary| dictionary.bytes.max(1))
+        .sum::<u64>() as f64;
+    let mut done_bytes = 0.0;
+    let mut names = Vec::new();
+    let mut hashes = Vec::new();
+    let mut guesses: Option<u64> = None;
+    let mut elapsed_seconds = 0;
+    let mut last = None;
+    for (index, dictionary) in dictionaries.into_iter().enumerate() {
+        let label = dictionary.record.name.clone().unwrap_or_else(|| {
+            dictionary
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "dictionary".to_owned())
+        });
+        let position = format!("Dictionary {} of {count}", index + 1);
+        let bytes = dictionary.bytes.max(1) as f64;
+        context.progress.set_stage(
+            format!("{position} · {label}"),
+            done_bytes / total_bytes,
+            bytes / total_bytes,
+        );
+        context.logs.push(format!("{position}: {label}."));
+        let result = audit(
+            context,
+            engagement,
+            capture,
+            &dictionary.path,
+            dictionary.record,
+        )?;
+        names.push(engagement.audit_wordlist.clone().unwrap_or(label));
+        hashes.push(
+            engagement
+                .audit_wordlist_sha256
+                .clone()
+                .unwrap_or_else(|| "not recorded".to_owned()),
+        );
+        if let Some(tested) = result.guesses {
+            guesses = Some(guesses.unwrap_or(0) + tested);
+        }
+        elapsed_seconds += result.elapsed_seconds;
+        done_bytes += bytes;
+        let ended = result.outcome != AuditOutcome::Exhausted;
+        last = Some(result);
+        if ended {
+            break;
+        }
+    }
+    let mut result = last.context("no dictionary was given")?;
+    let tried = names.len();
+    let latest = names.last().cloned().unwrap_or_default();
+    let tested = guesses
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "an unknown number of".to_owned());
+    result.message = match result.outcome {
+        AuditOutcome::Recovered => {
+            format!("{latest} contained the passphrase (dictionary {tried} of {count}).")
+        }
+        AuditOutcome::Exhausted => format!(
+            "The passphrase was not in any of the {count} dictionaries ({tested} candidates tested)."
+        ),
+        AuditOutcome::Stopped => format!(
+            "Audit stopped by the operator during {latest} (dictionary {tried} of {count}), after {tested} candidates; the dictionaries were not exhausted."
+        ),
+        AuditOutcome::NoHandshake | AuditOutcome::TargetMissing => result.message,
+    };
+    result.guesses = guesses;
+    result.elapsed_seconds = elapsed_seconds;
+    engagement.audit_wordlist = Some(names.join(", "));
+    engagement.audit_wordlist_sha256 = Some(hashes.join(", "));
+    engagement.audit_guesses = guesses;
+    engagement.audit_elapsed_seconds = Some(elapsed_seconds);
+    engagement.audit_outcome = Some(result.message.clone());
+    engagement.add_event("offline_dictionary_audit", result.message.clone());
+    context.store.save(engagement)?;
+    context.logs.push(result.message.clone());
+    Ok(result)
+}
+
 pub fn audit(
     context: &mut TaskContext,
     engagement: &mut Engagement,
@@ -1335,6 +1472,87 @@ mod tests {
         assert_eq!(result.guesses, Some(1));
         assert_eq!(sandbox.engagement.audit_recovered, Some(false));
         assert!(result.message.contains("1 candidates tested"));
+    }
+
+    fn two_dictionaries(sandbox: &Sandbox) -> Vec<AuditDictionary> {
+        ["first.txt", "second.txt"]
+            .into_iter()
+            .map(|name| AuditDictionary {
+                path: sandbox.file(name, b"one\n"),
+                record: WordlistRecord {
+                    name: Some(name.to_owned()),
+                    sha256: None,
+                },
+                bytes: 4,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_audit_of_several_dictionaries_tries_each_and_adds_them_up() {
+        let mut sandbox = Sandbox::new();
+        sandbox.set("audit", "audit-key-not-found");
+        let capture = sandbox.file("manual.cap", b"capture");
+        let dictionaries = two_dictionaries(&sandbox);
+        let result = audit_all(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            dictionaries,
+        )
+        .unwrap();
+        assert_eq!(result.outcome, AuditOutcome::Exhausted);
+        assert_eq!(result.guesses, Some(2));
+        assert!(
+            result
+                .message
+                .contains("not in any of the 2 dictionaries (2 candidates tested)"),
+            "{}",
+            result.message
+        );
+        let engagement = &sandbox.engagement;
+        assert_eq!(
+            engagement.audit_wordlist.as_deref(),
+            Some("first.txt, second.txt")
+        );
+        assert_eq!(engagement.audit_guesses, Some(2));
+        assert_eq!(engagement.audit_recovered, Some(false));
+        assert_eq!(
+            engagement
+                .audit_wordlist_sha256
+                .as_deref()
+                .map(|hashes| hashes.split(", ").count()),
+            Some(2)
+        );
+        // The second dictionary starts at half of the whole.
+        let progress = sandbox.context.progress.snapshot();
+        assert!(progress.note.starts_with("Dictionary 2 of 2 · second.txt"));
+        assert!(progress.ratio.is_some_and(|ratio| ratio >= 0.5));
+    }
+
+    #[test]
+    fn an_audit_of_several_dictionaries_stops_at_the_first_match() {
+        let mut sandbox = Sandbox::new();
+        let capture = sandbox.file("manual.cap", b"capture");
+        let dictionaries = two_dictionaries(&sandbox);
+        let result = audit_all(
+            &mut sandbox.context,
+            &mut sandbox.engagement,
+            &capture,
+            dictionaries,
+        )
+        .unwrap();
+        assert_eq!(result.outcome, AuditOutcome::Recovered);
+        assert_eq!(
+            result.message,
+            "first.txt contained the passphrase (dictionary 1 of 2)."
+        );
+        assert_eq!(
+            sandbox.engagement.audit_wordlist.as_deref(),
+            Some("first.txt")
+        );
+        assert_eq!(sandbox.engagement.audit_recovered, Some(true));
+        assert!(!sandbox.context.logs.join("\n").contains("second.txt"));
     }
 
     #[test]
