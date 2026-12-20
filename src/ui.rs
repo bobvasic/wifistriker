@@ -879,11 +879,14 @@ fn scan_art(tick: usize) -> Vec<Line<'static>> {
     };
 
     vec![
-        Line::from(Span::styled(format!("  {ring_top}"), dim)),
+        Line::from(Span::styled(format!("  {ring_top}  "), dim)),
         core_line(r1),
         core_line(r2),
         {
+            // Each line is centred on its own, so the label on the right is
+            // balanced on the left to keep the core in the middle.
             let mut line = core_line(r3);
+            line.spans.insert(0, Span::raw("         "));
             line.spans.push(Span::raw("  "));
             line.spans.push(Span::styled(sweep.to_owned(), core));
             line.spans.push(Span::styled(" sweep", dim));
@@ -891,7 +894,7 @@ fn scan_art(tick: usize) -> Vec<Line<'static>> {
         },
         core_line(r4),
         core_line(r5),
-        Line::from(Span::styled(format!("  {ring_bottom}"), dim)),
+        Line::from(Span::styled(format!("  {ring_bottom}  "), dim)),
         Line::from(vec![
             Span::raw("             "),
             Span::styled(beam.to_owned(), Style::default().fg(CRIMSON)),
@@ -902,7 +905,7 @@ fn scan_art(tick: usize) -> Vec<Line<'static>> {
             Span::raw("             "),
         ]),
         Line::from(vec![
-            Span::styled("             passive spectrum sweep", dim),
+            Span::styled("passive spectrum sweep", dim),
             Span::styled("  •  ", Style::default().fg(CRIMSON)),
             Span::styled("live", accent),
         ]),
@@ -949,9 +952,9 @@ fn capture_art(tick: usize) -> Vec<Line<'static>> {
     };
     let trace = match phase % 4 {
         0 => "▁▂▃▄▅▄▃▂▁▂▃▄▅▆▅▄▃▂",
-        1 => "▂▃▄▅▆▅▄▃▂▁▂▃▄▅▆▇▆▅▄",
-        2 => "▃▄▅▆▇▆▅▄▃▂▁▂▃▄▅▆▅▄▃",
-        _ => "▄▅▆▅▄▃▂▁▂▃▄▅▆▇▆▅▄▃▂",
+        1 => "▂▃▄▅▆▅▄▃▂▁▂▃▄▅▆▇▆▅",
+        2 => "▃▄▅▆▇▆▅▄▃▂▁▂▃▄▅▆▅▄",
+        _ => "▄▅▆▅▄▃▂▁▂▃▄▅▆▇▆▅▄▃",
     };
     let frame_style = Style::default().fg(GREEN);
     let dim = Style::default().fg(MUTED);
@@ -961,24 +964,27 @@ fn capture_art(tick: usize) -> Vec<Line<'static>> {
 
     vec![
         Line::from(Span::styled(
-            "      ╭────────────╮                         ╭────────────╮      ".to_owned(),
+            "      ╭────────────╮                                  ╭────────────╮      ".to_owned(),
             frame_style,
         )),
         Line::from(vec![
             Span::styled("      │    AP ".to_owned(), frame_style),
             Span::styled("◉".to_owned(), core),
-            Span::styled("    │".to_owned(), frame_style),
+            Span::styled("    │    ".to_owned(), frame_style),
             Span::styled(left.to_owned(), signal),
             Span::styled(mid.to_owned(), dim),
             Span::styled(right.to_owned(), signal),
-            Span::styled("│    ".to_owned(), frame_style),
+            Span::styled("    │    ".to_owned(), frame_style),
             Span::styled("◉".to_owned(), core),
             Span::styled(" STA   │      ".to_owned(), frame_style),
         ]),
         Line::from(vec![
             Span::styled("      │  ".to_owned(), frame_style),
             Span::styled("target AP".to_owned(), Style::default().fg(WHITE)),
-            Span::styled(" │                         │   ".to_owned(), frame_style),
+            Span::styled(
+                " │                                  │   ".to_owned(),
+                frame_style,
+            ),
             Span::styled("client".to_owned(), Style::default().fg(WHITE)),
             Span::styled("   │      ".to_owned(), frame_style),
         ]),
@@ -990,21 +996,21 @@ fn capture_art(tick: usize) -> Vec<Line<'static>> {
             Span::styled("╰──────┬─────╯      ".to_owned(), frame_style),
         ]),
         Line::from(vec![
-            Span::styled("            │                ".to_owned(), frame_style),
+            Span::styled("            │                 ".to_owned(), frame_style),
             Span::styled("802.11 / EAPOL".to_owned(), Style::default().fg(CRIMSON)),
-            Span::styled("                │            ".to_owned(), frame_style),
+            Span::styled("                 │            ".to_owned(), frame_style),
         ]),
         Line::from(vec![
-            Span::styled("            ╰──────────────  ".to_owned(), frame_style),
+            Span::styled("            ╰─────────────  ".to_owned(), frame_style),
             Span::styled(trace.to_owned(), signal),
-            Span::styled("  ──────────────╯            ".to_owned(), frame_style),
+            Span::styled("  ─────────────╯            ".to_owned(), frame_style),
         ]),
         Line::from(vec![
             Span::styled("                passive monitor ".to_owned(), dim),
             Span::styled("·".to_owned(), Style::default().fg(CRIMSON)),
             Span::styled(" no deauth ".to_owned(), dim),
             Span::styled("·".to_owned(), Style::default().fg(CRIMSON)),
-            Span::styled(" receiver only            ".to_owned(), dim),
+            Span::styled(" receiver only               ".to_owned(), dim),
         ]),
     ]
 }
@@ -1031,13 +1037,13 @@ fn generic_art(tick: usize) -> Vec<Line<'static>> {
             frame_style,
         )),
         Line::from(vec![
-            Span::styled("          │   ".to_owned(), frame_style),
+            Span::styled("          │    ".to_owned(), frame_style),
             Span::styled(sweep.to_owned(), accent),
             Span::styled("  ".to_owned(), frame_style),
             Span::styled("OPERATION IN PROGRESS".to_owned(), label),
-            Span::styled("   ".to_owned(), frame_style),
+            Span::styled("    ".to_owned(), frame_style),
             Span::styled(bar.to_owned(), Style::default().fg(GREEN)),
-            Span::styled("   │          ".to_owned(), frame_style),
+            Span::styled("    │          ".to_owned(), frame_style),
         ]),
         Line::from(Span::styled(
             "          ╰──────────────────────────────────────────╯          ".to_owned(),
@@ -1411,6 +1417,37 @@ mod tests {
         let screen = rendered(&app, 120, 40);
         assert!(screen.contains("Press P to save"));
         assert!(screen.contains("Audit       Audit stopped by the operator after 12 candidates."));
+    }
+
+    /// The art is centred line by line, so its lines stay aligned only when
+    /// they are equally wide, or, for the radar, centred on the same column.
+    #[test]
+    fn the_live_art_stays_aligned_in_every_frame() {
+        fn text(line: &Line<'_>) -> Vec<char> {
+            line.spans
+                .iter()
+                .flat_map(|span| span.content.chars())
+                .collect()
+        }
+        for tick in 0..8 {
+            for line in capture_art(tick) {
+                assert_eq!(line.width(), 74, "capture, tick {tick}: {line}");
+            }
+            let capture: Vec<_> = capture_art(tick).iter().map(text).collect();
+            for column in [12, 61] {
+                assert_eq!(capture[3][column], '┬', "tick {tick}");
+                assert_eq!(capture[4][column], '│', "tick {tick}");
+            }
+            for line in generic_art(tick) {
+                assert_eq!(line.width(), 64, "progress box, tick {tick}: {line}");
+            }
+            let scan = scan_art(tick);
+            for line in &scan {
+                assert_eq!(line.width() % 2, 1, "radar, tick {tick}: {line}");
+            }
+            let core = text(&scan[3]);
+            assert_eq!(core[core.len() / 2], '◉', "tick {tick}");
+        }
     }
 
     #[test]

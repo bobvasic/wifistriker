@@ -34,10 +34,10 @@ deauthentication, packet injection, client disconnection, WPS attacks, or
 router exploitation.
 
 <p align="center">
-  <img src="assets/wifistriker-tui.gif" alt="Animated walkthrough of the WiFiStriker terminal interface: authorization, adapter selection, passive discovery, target selection, offline audit and the assessment report" width="100%">
+  <img src="assets/wifistriker-tui.gif" alt="Animated walkthrough of the WiFiStriker terminal interface: authorization, adapter selection, passive discovery, target selection, handshake capture, offline audit and the assessment report" width="100%">
 </p>
 <p align="center">
-  <sub>The six-step workflow at 120 × 41. Every frame is drawn by the application's own interface code, with demonstration data.</sub>
+  <sub>The six-step workflow at 120 × 47. Every frame is drawn by the application's own interface code, with demonstration data.</sub>
 </p>
 
 ## Install with one command

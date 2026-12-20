@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed the live art of the discovery, capture and progress panels, whose lines were drawn out of line with each other: the radar's middle row sat to the left of the rings, and the capture diagram's boxes did not close.
+- The README shows an animated walkthrough of the interface.
+
 ## 1.2.0 — 2026-12-18
 
 ### Results that were wrong
