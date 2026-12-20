@@ -39,7 +39,7 @@ wifistriker --legal
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
   https://raw.githubusercontent.com/bobvasic/wifistriker/main/install.sh |
-  sh -s -- --release v1.2.0
+  sh -s -- --release v1.3.0
 ```
 
 ## Build provenance
@@ -71,7 +71,7 @@ To verify an archive yourself:
 gh attestation verify wifistriker-x86_64-unknown-linux-musl.tar.gz \
   --repo bobvasic/wifistriker \
   --signer-workflow bobvasic/wifistriker/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.2.0
+  --source-ref refs/tags/v1.3.0
 ```
 
 ## Custom prefix
