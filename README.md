@@ -33,6 +33,13 @@ It is intentionally receiver-only: WiFiStriker does **not** implement
 deauthentication, packet injection, client disconnection, WPS attacks, or
 router exploitation.
 
+<p align="center">
+  <img src="assets/wifistriker-tui.gif" alt="Animated walkthrough of the WiFiStriker terminal interface: authorization, adapter selection, passive discovery, target selection, offline audit and the assessment report" width="100%">
+</p>
+<p align="center">
+  <sub>The six-step workflow at 120 × 41. Every frame is drawn by the application's own interface code, with demonstration data.</sub>
+</p>
+
 ## Install with one command
 
 ```bash
