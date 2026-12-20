@@ -2,6 +2,7 @@ use crate::app::{App, Tab, TaskKind};
 use crate::report::{audit_summary, has_audit_record};
 use crate::wordlists::TOP_WORDLISTS;
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -9,6 +10,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Clear, Gauge, Padding, Paragraph, Row, Table, TableState,
     Tabs, Wrap,
 };
+use std::f64::consts::TAU;
 
 const BG: Color = Color::Rgb(7, 17, 15);
 const PANEL: Color = Color::Rgb(12, 25, 22);
@@ -538,7 +540,10 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(format!(" — {validation}"), Style::default().fg(TEXT)),
         ]),
     ];
-    if app.task_running {
+    if app.task_kind == Some(TaskKind::Capture) {
+        // The radar screen carries the target and the capture window itself.
+        render_task_panel(frame, chunks[0], app);
+    } else if app.task_running {
         let body = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(11), Constraint::Min(8)])
@@ -912,107 +917,365 @@ fn scan_art(tick: usize) -> Vec<Line<'static>> {
     ]
 }
 
-fn capture_art(tick: usize) -> Vec<Line<'static>> {
-    let phase = tick % 8;
-    let left = match phase {
-        0 => " ))      ",
-        1 => " )))     ",
-        2 => "))))     ",
-        3 => " ))))    ",
-        4 => "  )))    ",
-        5 => " )))) )  ",
-        6 => "  )))    ",
-        _ => " ))      ",
-    };
-    let mid = match phase {
-        0 => "  ·  ·  ",
-        1 => " ·  · · ",
-        2 => "·  ·  · ",
-        3 => " · ·  · ",
-        4 => "·  · ·  ",
-        5 => " ·  · · ",
-        6 => "  · ·  ·",
-        _ => " ·  ·  ·",
-    };
-    let right = match phase {
-        0 => "      (( ",
-        1 => "     ((( ",
-        2 => "     ))))",
-        3 => "    (((( ",
-        4 => "    (((  ",
-        5 => "  ( (((( ",
-        6 => "    (((  ",
-        _ => "      (( ",
-    };
-    let lock = match phase {
-        0 | 4 => "  [ listening… ]  ",
-        1 | 5 => "  [ eapol wait ]  ",
-        2 | 6 => "  [ handshake? ]  ",
-        _ => "  [  verifying ]  ",
-    };
-    let trace = match phase % 4 {
-        0 => "▁▂▃▄▅▄▃▂▁▂▃▄▅▆▅▄▃▂",
-        1 => "▂▃▄▅▆▅▄▃▂▁▂▃▄▅▆▇▆▅",
-        2 => "▃▄▅▆▇▆▅▄▃▂▁▂▃▄▅▆▅▄",
-        _ => "▄▅▆▅▄▃▂▁▂▃▄▅▆▇▆▅▄▃",
-    };
-    let frame_style = Style::default().fg(GREEN);
-    let dim = Style::default().fg(MUTED);
-    let core = Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD);
-    let signal = Style::default().fg(AMBER);
-    let label = Style::default().fg(WHITE).add_modifier(Modifier::BOLD);
+/// One turn of the capture radar's beam.
+const SWEEP_PERIOD_MS: u128 = 4800;
+/// How far behind the beam its afterglow reaches, in radians.
+const AFTERGLOW: f64 = 1.9;
+/// Ordered-dither thresholds: the afterglow thins out as it fades.
+const DITHER: [[f64; 4]; 4] = [
+    [0.03, 0.53, 0.16, 0.66],
+    [0.78, 0.28, 0.91, 0.41],
+    [0.22, 0.72, 0.09, 0.59],
+    [0.97, 0.47, 0.84, 0.34],
+];
 
-    vec![
-        Line::from(Span::styled(
-            "      ╭────────────╮                                  ╭────────────╮      ".to_owned(),
-            frame_style,
-        )),
-        Line::from(vec![
-            Span::styled("      │    AP ".to_owned(), frame_style),
-            Span::styled("◉".to_owned(), core),
-            Span::styled("    │    ".to_owned(), frame_style),
-            Span::styled(left.to_owned(), signal),
-            Span::styled(mid.to_owned(), dim),
-            Span::styled(right.to_owned(), signal),
-            Span::styled("    │    ".to_owned(), frame_style),
-            Span::styled("◉".to_owned(), core),
-            Span::styled(" STA   │      ".to_owned(), frame_style),
-        ]),
-        Line::from(vec![
-            Span::styled("      │  ".to_owned(), frame_style),
-            Span::styled("target AP".to_owned(), Style::default().fg(WHITE)),
-            Span::styled(
-                " │                                  │   ".to_owned(),
-                frame_style,
+fn blend(from: Color, to: Color, share: f64) -> Color {
+    let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (from, to) else {
+        return to;
+    };
+    let share = share.clamp(0.0, 1.0);
+    let channel =
+        |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * share).round() as u8;
+    Color::Rgb(channel(r1, r2), channel(g1, g2), channel(b1, b2))
+}
+
+/// Where the beam points, clockwise from the top, in radians.
+fn sweep_angle(app: &App) -> f64 {
+    let elapsed = app
+        .task_started_at
+        .map(|started| started.elapsed().as_millis())
+        .unwrap_or(0);
+    (elapsed % SWEEP_PERIOD_MS) as f64 / SWEEP_PERIOD_MS as f64 * TAU
+}
+
+/// The number in "… · 2 client(s) seen · …", the capture's progress note.
+fn clients_seen(note: &str) -> usize {
+    note.split_once(" client(s) seen")
+        .and_then(|(head, _)| head.rsplit(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+/// How bright one dot of the radar screen is: the range rings, the dotted
+/// crosshair, the bearing ticks on the rim, and the beam with its afterglow.
+/// `dx` and `dy` are counted in dots from the centre.
+fn radar_dot(dx: i32, dy: i32, radius: f64, beam: f64) -> Option<f64> {
+    let distance = f64::from(dx * dx + dy * dy).sqrt();
+    if distance > radius + 0.5 {
+        return None;
+    }
+    let mut level: Option<f64> = None;
+    let mut lift = |value: f64| level = Some(level.map_or(value, |seen| seen.max(value)));
+    for (ring, glow) in [(1.0, 0.44), (2.0 / 3.0, 0.24), (1.0 / 3.0, 0.24)] {
+        if (distance - ring * radius).abs() < 0.55 {
+            lift(glow);
+        }
+    }
+    if (dx == 0 || dy == 0) && (dx + dy).rem_euclid(2) == 0 {
+        lift(0.2);
+    }
+    let angle = f64::from(dx).atan2(-f64::from(dy)).rem_euclid(TAU);
+    if distance > radius * 0.88 {
+        let step = TAU / 12.0;
+        let offset = (angle + step / 2.0).rem_euclid(step) - step / 2.0;
+        if (offset * distance).abs() < 0.5 {
+            lift(0.44);
+        }
+    }
+    if distance < 1.0 {
+        lift(1.0);
+    } else {
+        let age = (beam - angle).rem_euclid(TAU);
+        if age * distance < 1.1 {
+            lift(1.7);
+        } else if age < AFTERGLOW {
+            let glow = (1.0 - age / AFTERGLOW).powf(1.7);
+            let threshold = DITHER[dy.rem_euclid(4) as usize][dx.rem_euclid(4) as usize];
+            if glow > threshold {
+                lift(0.25 + 0.75 * glow);
+            }
+        }
+    }
+    level
+}
+
+/// A contact on the radar screen. Like a phosphor screen, it is brightest
+/// just after the beam has passed and fades until the beam comes round.
+struct Blip {
+    /// Clockwise from the top, in radians.
+    angle: f64,
+    /// Distance from the centre, as a share of the radius.
+    range: f64,
+    symbol: &'static str,
+    label: &'static str,
+    faint: Color,
+    bright: Color,
+    /// A locked contact does not fade.
+    steady: bool,
+}
+
+/// Draws the radar screen in braille: two dots across and four down in every
+/// cell, which are close to square in a terminal.
+fn render_radar(buffer: &mut Buffer, area: Rect, beam: f64, blips: &[Blip]) {
+    const DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+    let (width, height) = (i32::from(area.width) * 2, i32::from(area.height) * 4);
+    let (centre_x, centre_y) = (width / 2, height / 2);
+    let radius = f64::from(width.min(height) / 2 - 1);
+    if radius < 4.0 {
+        return;
+    }
+    for row in 0..area.height {
+        for column in 0..area.width {
+            let mut pattern = 0_u8;
+            let mut peak = 0.0_f64;
+            for (y, bits) in DOTS.iter().enumerate() {
+                for (x, bit) in bits.iter().enumerate() {
+                    let dx = i32::from(column) * 2 + x as i32 - centre_x;
+                    let dy = i32::from(row) * 4 + y as i32 - centre_y;
+                    if let Some(level) = radar_dot(dx, dy, radius, beam) {
+                        pattern |= bit;
+                        peak = peak.max(level);
+                    }
+                }
+            }
+            if pattern == 0 {
+                continue;
+            }
+            let color = if peak > 1.0 {
+                blend(GREEN, WHITE, (peak - 1.0) * 1.1)
+            } else {
+                blend(PANEL, GREEN, 0.14 + 0.86 * peak)
+            };
+            let symbol = char::from_u32(0x2800 + u32::from(pattern)).unwrap_or(' ');
+            buffer[(area.x + column, area.y + row)]
+                .set_char(symbol)
+                .set_fg(color);
+        }
+    }
+    for blip in blips {
+        let x = f64::from(centre_x) + blip.range * radius * blip.angle.sin();
+        let y = f64::from(centre_y) - blip.range * radius * blip.angle.cos();
+        let (column, row) = ((x / 2.0).floor(), (y / 4.0).floor());
+        if column < 0.0
+            || row < 0.0
+            || column >= f64::from(area.width)
+            || row >= f64::from(area.height)
+        {
+            continue;
+        }
+        let (column, row) = (area.x + column as u16, area.y + row as u16);
+        let age = (beam - blip.angle).rem_euclid(TAU) / TAU;
+        let glow = if blip.steady {
+            1.0
+        } else {
+            (1.0 - age).powi(3)
+        };
+        let mut style = Style::default().fg(blend(blip.faint, blip.bright, 0.3 + 0.7 * glow));
+        if blip.steady || age < 0.14 {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        buffer[(column, row)]
+            .set_symbol(blip.symbol)
+            .set_style(style);
+        let label = blip.label.chars().map(Some);
+        for (index, character) in std::iter::once(None).chain(label).enumerate() {
+            if blip.label.is_empty() {
+                break;
+            }
+            let character = character.unwrap_or(' ');
+            let column = column + 1 + index as u16;
+            if column < area.right() {
+                buffer[(column, row)].set_char(character).set_style(style);
+            }
+        }
+    }
+}
+
+/// The capture screen: a radar sweep with the target and the clients seen so
+/// far as contacts, and the readouts beside it.
+fn render_capture_scope(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let note = app.task_live_detail();
+    let locked = note.contains("handshake material seen");
+    let clients = clients_seen(&note);
+    let engagement = app.engagement.as_ref();
+    let bssid = engagement.and_then(|item| item.target_bssid.as_deref());
+    let signal = bssid
+        .and_then(|bssid| app.access_points.iter().find(|ap| ap.bssid == bssid))
+        .map(|ap| ap.power);
+    let beam = sweep_angle(app);
+
+    // The stronger the signal, the nearer the target is drawn to the centre.
+    let range = signal.map_or(0.6, |power| {
+        ((-f64::from(power) - 25.0) / 70.0).clamp(0.24, 0.86)
+    });
+    let mut blips = Vec::new();
+    // Where a client is drawn says nothing about where it is.
+    for index in 0..clients.min(8) {
+        let turn = index as f64;
+        blips.push(Blip {
+            angle: (3.3 + turn * 2.399_963).rem_euclid(TAU),
+            range: 0.34 + 0.5 * (0.3 + turn * 0.618_034).fract(),
+            symbol: "•",
+            label: "",
+            faint: Color::Rgb(84, 66, 34),
+            bright: AMBER,
+            steady: false,
+        });
+    }
+
+    // The target is drawn last, on top of any client.
+    blips.push(if locked {
+        Blip {
+            angle: 0.92,
+            range,
+            symbol: "◆",
+            label: "LOCK",
+            faint: GREEN,
+            bright: GREEN,
+            steady: true,
+        }
+    } else {
+        Blip {
+            angle: 0.92,
+            range,
+            symbol: "◆",
+            label: "AP",
+            faint: Color::Rgb(96, 22, 34),
+            bright: RED,
+            steady: false,
+        }
+    });
+    let muted = Style::default().fg(MUTED);
+    let row = |label: &'static str, value: Vec<Span<'static>>| {
+        let mut spans = vec![Span::styled(format!("{label:<10}"), muted)];
+        spans.extend(value);
+        Line::from(spans)
+    };
+    let plain = |text: String| Span::styled(text, Style::default().fg(TEXT));
+    let mut readout = vec![
+        row(
+            "TARGET",
+            vec![Span::styled(
+                engagement
+                    .and_then(|item| item.target_essid.clone())
+                    .unwrap_or_else(|| "No target".to_owned()),
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            )],
+        ),
+        row(
+            "BSSID",
+            vec![plain(format!(
+                "{} · channel {}",
+                bssid.unwrap_or("—"),
+                engagement
+                    .and_then(|item| item.target_channel)
+                    .map_or_else(|| "—".to_owned(), |channel| channel.to_string())
+            ))],
+        ),
+    ];
+    if let Some(power) = signal {
+        let bars = ((f64::from(power) + 95.0) / 12.0).round().clamp(1.0, 5.0) as usize;
+        let meter: Vec<char> = "▂▃▅▆▇".chars().collect();
+        readout.push(row(
+            "SIGNAL",
+            vec![
+                Span::styled(
+                    meter[..bars].iter().collect::<String>(),
+                    Style::default().fg(GREEN),
+                ),
+                Span::styled(
+                    meter[bars..].iter().collect::<String>(),
+                    Style::default().fg(LINE),
+                ),
+                plain(format!("  {power} dBm")),
+            ],
+        ));
+    }
+    readout.push(row(
+        "CONTACTS",
+        vec![
+            Span::styled("◆ ", Style::default().fg(if locked { GREEN } else { RED })),
+            plain("access point   ".to_owned()),
+            Span::styled("• ", Style::default().fg(AMBER)),
+            plain(format!("{clients} client(s)")),
+        ],
+    ));
+    readout.push(row(
+        "EAPOL",
+        if locked {
+            vec![Span::styled(
+                "◆ HANDSHAKE MATERIAL SEEN",
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            )]
+        } else {
+            vec![
+                Span::styled(
+                    format!("{} ", spinner(tick(app))),
+                    Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "listening",
+                    Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
+                ),
+                plain(" · handshake not seen yet".to_owned()),
+            ]
+        },
+    ));
+    readout.push(row(
+        "MODE",
+        vec![Span::styled(
+            "Receiver-only · no deauthentication, no injection",
+            Style::default().fg(AMBER),
+        )],
+    ));
+    readout.push(row(
+        "WINDOW",
+        vec![plain(format!(
+            "up to {} s · ends early on a handshake or PMKID",
+            app.capture_duration
+        ))],
+    ));
+    readout.push(row(
+        "SWEEP",
+        vec![
+            plain(format!("{:03.0}°", beam.to_degrees().floor())),
+            Span::styled("  passive monitor", muted),
+        ],
+    ));
+
+    const GAP: u16 = 4;
+    const READOUT: u16 = 62;
+    let with_readout = area.width >= 60;
+    let dial = (area.height * 2).min(if with_readout {
+        area.width / 3
+    } else {
+        area.width
+    });
+    let beside = if with_readout {
+        (area.width - dial - GAP).min(READOUT)
+    } else {
+        0
+    };
+    let group = dial + if with_readout { GAP + beside } else { 0 };
+    let left = area.x + (area.width - group) / 2;
+    render_radar(
+        frame.buffer_mut(),
+        Rect::new(left, area.y, dial, area.height),
+        beam,
+        &blips,
+    );
+    if with_readout {
+        let lines = (readout.len() as u16).min(area.height);
+        frame.render_widget(
+            Paragraph::new(readout),
+            Rect::new(
+                left + dial + GAP,
+                area.y + (area.height - lines) / 2,
+                beside,
+                lines,
             ),
-            Span::styled("client".to_owned(), Style::default().fg(WHITE)),
-            Span::styled("   │      ".to_owned(), frame_style),
-        ]),
-        Line::from(vec![
-            Span::styled("      ╰─────┬──────╯".to_owned(), frame_style),
-            Span::styled("~~~~~~~~".to_owned(), dim),
-            Span::styled(lock.to_owned(), label),
-            Span::styled("~~~~~~~~".to_owned(), dim),
-            Span::styled("╰──────┬─────╯      ".to_owned(), frame_style),
-        ]),
-        Line::from(vec![
-            Span::styled("            │                 ".to_owned(), frame_style),
-            Span::styled("802.11 / EAPOL".to_owned(), Style::default().fg(CRIMSON)),
-            Span::styled("                 │            ".to_owned(), frame_style),
-        ]),
-        Line::from(vec![
-            Span::styled("            ╰─────────────  ".to_owned(), frame_style),
-            Span::styled(trace.to_owned(), signal),
-            Span::styled("  ─────────────╯            ".to_owned(), frame_style),
-        ]),
-        Line::from(vec![
-            Span::styled("                passive monitor ".to_owned(), dim),
-            Span::styled("·".to_owned(), Style::default().fg(CRIMSON)),
-            Span::styled(" no deauth ".to_owned(), dim),
-            Span::styled("·".to_owned(), Style::default().fg(CRIMSON)),
-            Span::styled(" receiver only               ".to_owned(), dim),
-        ]),
-    ]
+        );
+    }
 }
 
 fn generic_art(tick: usize) -> Vec<Line<'static>> {
@@ -1056,7 +1319,6 @@ fn task_art(app: &App) -> Vec<Line<'static>> {
     let t = tick(app);
     match app.task_kind {
         Some(TaskKind::Scan) => scan_art(t),
-        Some(TaskKind::Capture) => capture_art(t),
         _ => generic_art(t),
     }
 }
@@ -1107,11 +1369,14 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ])
         .split(inner);
 
-    let art_lines = task_art(app);
-    frame.render_widget(
-        Paragraph::new(art_lines).alignment(Alignment::Center),
-        chunks[0],
-    );
+    if app.task_kind == Some(TaskKind::Capture) {
+        render_capture_scope(frame, chunks[0], app);
+    } else {
+        frame.render_widget(
+            Paragraph::new(task_art(app)).alignment(Alignment::Center),
+            chunks[0],
+        );
+    }
 
     let elapsed = app.task_elapsed_secs();
     let stage = app.task_phase().to_ascii_uppercase();
@@ -1430,14 +1695,6 @@ mod tests {
                 .collect()
         }
         for tick in 0..8 {
-            for line in capture_art(tick) {
-                assert_eq!(line.width(), 74, "capture, tick {tick}: {line}");
-            }
-            let capture: Vec<_> = capture_art(tick).iter().map(text).collect();
-            for column in [12, 61] {
-                assert_eq!(capture[3][column], '┬', "tick {tick}");
-                assert_eq!(capture[4][column], '│', "tick {tick}");
-            }
             for line in generic_art(tick) {
                 assert_eq!(line.width(), 64, "progress box, tick {tick}: {line}");
             }
@@ -1448,6 +1705,51 @@ mod tests {
             let core = text(&scan[3]);
             assert_eq!(core[core.len() / 2], '◉', "tick {tick}");
         }
+    }
+
+    #[test]
+    fn a_running_capture_shows_the_radar_and_its_readouts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        let mut engagement = app.store.create("Operator", "SOW-42").unwrap();
+        engagement.target_essid = Some("LAB".to_owned());
+        engagement.target_bssid = Some("02:00:00:00:00:01".to_owned());
+        engagement.target_channel = Some(6);
+        app.engagement = Some(engagement);
+        app.tab = Tab::Capture;
+        app.task_running = true;
+        app.task_kind = Some(TaskKind::Capture);
+        app.task_started_at = Some(Instant::now());
+        app.task_total_secs = Some(1800);
+        app.task_detail = "capture 1.0 KiB · 3 client(s) seen · handshake not seen yet".to_owned();
+
+        let screen = rendered(&app, 120, 40);
+        assert!(
+            screen
+                .chars()
+                .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+        );
+        assert!(screen.contains("TARGET    LAB"));
+        assert!(screen.contains("02:00:00:00:00:01 · channel 6"));
+        assert!(screen.contains("3 client(s)"));
+        assert!(screen.contains("Receiver-only · no deauthentication, no injection"));
+        assert_eq!(
+            screen.matches('•').count() - screen.matches("• 3 client").count(),
+            3
+        );
+        assert!(screen.contains("◆ AP"));
+
+        app.task_detail =
+            "capture 2.0 KiB · handshake material seen; saving the capture".to_owned();
+        let screen = rendered(&app, 120, 40);
+        assert!(screen.contains("◆ LOCK"));
+        assert!(screen.contains("HANDSHAKE MATERIAL SEEN"));
+
+        // No size makes the radar draw outside its panel.
+        for (width, height) in [(80, 24), (60, 20), (40, 12), (20, 8), (200, 70)] {
+            rendered(&app, width, height);
+        }
+        assert_eq!(clients_seen("no count here"), 0);
     }
 
     #[test]
