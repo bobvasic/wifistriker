@@ -3,8 +3,9 @@
 ## Unreleased
 
 - The Audit step has a sixth choice, **All five in turn**: it prepares every managed dictionary and audits the capture against each in the order listed, stopping at the first that holds the passphrase. The progress bar covers the whole run, and the engagement record and reports name every dictionary that was used, with the candidates and time of all of them.
+- The discovery step now shows the same radar screen while it scans: each network seen so far is a contact, drawn nearer the centre the stronger its signal, and the adapter, bands, contact count, strongest networks, receiver-only mode and scan window are beside it. While a scan runs, the radar takes the place of the key hints above it.
 - The capture step now shows a radar screen while it waits for a handshake: a rotating beam with an afterglow, the target placed by its signal strength, one contact per client seen, and the target, signal, capture window and receiver-only mode beside it. While a capture runs, the radar takes the place of the text panel above it.
-- Fixed the live art of the discovery, capture and progress panels, whose lines were drawn out of line with each other: the radar's middle row sat to the left of the rings, and the capture diagram's boxes did not close.
+- Fixed the progress panel's box, whose lines were drawn out of line with each other.
 - The README shows an animated walkthrough of the interface.
 
 ## 1.2.0 — 2026-12-18

@@ -391,6 +391,16 @@ fn render_adapter(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if app.task_kind == Some(TaskKind::Scan) {
+        // The radar screen carries the adapter, the bands and the window.
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(10), Constraint::Length(2)])
+            .split(area);
+        render_task_panel(frame, chunks[0], app);
+        frame.render_widget(status_line(app), chunks[1]);
+        return;
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -818,124 +828,7 @@ fn spinner(tick: usize) -> &'static str {
     FRAMES[tick % FRAMES.len()]
 }
 
-fn scan_art(tick: usize) -> Vec<Line<'static>> {
-    let pulse = tick % 8;
-    let sweep = ["◜", "◝", "◞", "◟", "◜", "◝", "◞", "◟"][pulse];
-    let beam = match pulse {
-        0 | 4 => "·",
-        1 | 3 | 5 | 7 => "•",
-        _ => "●",
-    };
-    let (ring_top, r1, r2, r3, r4, r5, ring_bottom) = match pulse % 4 {
-        0 => (
-            "               .    ·    .               ",
-            "            ·      ╭─────╮      ·            ",
-            "         ·     ╭─┤  )))))  ├─╮     ·         ",
-            "        ·    ╭┤   ((  ◉  ))   ├╮    ·        ",
-            "         ·     ╰─┤  (((((  ├─╯     ·         ",
-            "            ·      ╰─────╯      ·            ",
-            "               '    ·    '               ",
-        ),
-        1 => (
-            "            .    ·  ·  ·    .            ",
-            "          ·      ╭─────────╮      ·          ",
-            "        ·    ╭──┤ ))))))))) ├──╮    ·        ",
-            "       ·   ╭─┤  (((  ◉  )))  ├─╮   ·       ",
-            "        ·    ╰──┤ ((((((((( ├──╯    ·        ",
-            "          ·      ╰─────────╯      ·          ",
-            "            '    ·  ·  ·    '            ",
-        ),
-        2 => (
-            "         .    ·   · · ·   ·    .         ",
-            "        ·      ╭─────────────╮      ·        ",
-            "       ·   ╭───┤)))))))))))))├───╮   ·       ",
-            "      ·  ╭──┤ ((((   ◉   )))) ├──╮  ·      ",
-            "       ·   ╰───┤(((((((((((((├───╯   ·       ",
-            "        ·      ╰─────────────╯      ·        ",
-            "         '    ·   · · ·   ·    '         ",
-        ),
-        _ => (
-            "            .    ·  ·  ·    .            ",
-            "          ·      ╭─────────╮      ·          ",
-            "        ·    ╭──┤ ))))))))) ├──╮    ·        ",
-            "       ·   ╭─┤  (((  ◉  )))  ├─╮   ·       ",
-            "        ·    ╰──┤ ((((((((( ├──╯    ·        ",
-            "          ·      ╰─────────╯      ·          ",
-            "            '    ·  ·  ·    '            ",
-        ),
-    };
-    let meters = [
-        "▁▂▃▄▅▆▇█▇▆▅▄▃▂▁",
-        "▂▃▄▅▆▇█▇▆▅▄▃▂▁▂",
-        "▃▄▅▆▇█▇▆▅▄▃▂▁▂▃",
-        "▄▅▆▇█▇▆▅▄▃▂▁▂▃▄",
-    ];
-    let meter = meters[pulse % meters.len()];
-    let dim = Style::default().fg(MUTED);
-    let frame_style = Style::default().fg(GREEN);
-    let core = Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD);
-    let accent = Style::default().fg(WHITE).add_modifier(Modifier::BOLD);
-
-    let core_line = |line: &'static str| -> Line<'static> {
-        let mut spans = Vec::new();
-        let mut buf = String::new();
-        let mut buf_is_core = false;
-        let mut buf_set = false;
-        for ch in line.chars() {
-            let is_core = ch == '◉';
-            if !buf_set {
-                buf_is_core = is_core;
-                buf_set = true;
-            }
-            if is_core != buf_is_core {
-                let style = if buf_is_core { core } else { frame_style };
-                spans.push(Span::styled(std::mem::take(&mut buf), style));
-                buf_is_core = is_core;
-            }
-            buf.push(ch);
-        }
-        if !buf.is_empty() {
-            let style = if buf_is_core { core } else { frame_style };
-            spans.push(Span::styled(buf, style));
-        }
-        Line::from(spans)
-    };
-
-    vec![
-        Line::from(Span::styled(format!("  {ring_top}  "), dim)),
-        core_line(r1),
-        core_line(r2),
-        {
-            // Each line is centred on its own, so the label on the right is
-            // balanced on the left to keep the core in the middle.
-            let mut line = core_line(r3);
-            line.spans.insert(0, Span::raw("         "));
-            line.spans.push(Span::raw("  "));
-            line.spans.push(Span::styled(sweep.to_owned(), core));
-            line.spans.push(Span::styled(" sweep", dim));
-            line
-        },
-        core_line(r4),
-        core_line(r5),
-        Line::from(Span::styled(format!("  {ring_bottom}  "), dim)),
-        Line::from(vec![
-            Span::raw("             "),
-            Span::styled(beam.to_owned(), Style::default().fg(CRIMSON)),
-            Span::raw("  "),
-            Span::styled(meter.to_owned(), frame_style),
-            Span::raw("  "),
-            Span::styled(beam.to_owned(), Style::default().fg(CRIMSON)),
-            Span::raw("             "),
-        ]),
-        Line::from(vec![
-            Span::styled("passive spectrum sweep", dim),
-            Span::styled("  •  ", Style::default().fg(CRIMSON)),
-            Span::styled("live", accent),
-        ]),
-    ]
-}
-
-/// One turn of the capture radar's beam.
+/// One turn of the radar's beam.
 const SWEEP_PERIOD_MS: u128 = 4800;
 /// How far behind the beam its afterglow reaches, in radians.
 const AFTERGLOW: f64 = 1.9;
@@ -964,6 +857,64 @@ fn sweep_angle(app: &App) -> f64 {
         .map(|started| started.elapsed().as_millis())
         .unwrap_or(0);
     (elapsed % SWEEP_PERIOD_MS) as f64 / SWEEP_PERIOD_MS as f64 * TAU
+}
+
+/// A signal strength airodump-ng measured; it writes -1 when it has none.
+fn measured(power: i16) -> Option<i16> {
+    (power < -1).then_some(power)
+}
+
+/// How far from the centre a network is drawn, as a share of the radius:
+/// the stronger its signal, the nearer.
+fn signal_range(power: Option<i16>) -> f64 {
+    power.map_or(0.6, |power| {
+        ((-f64::from(power) - 25.0) / 70.0).clamp(0.24, 0.86)
+    })
+}
+
+/// Signal bars for `power` dBm, lit in green.
+fn signal_meter(power: i16) -> Vec<Span<'static>> {
+    let bars = ((f64::from(power) + 95.0) / 12.0).round().clamp(1.0, 5.0) as usize;
+    let meter: Vec<char> = "▂▃▅▆▇".chars().collect();
+    vec![
+        Span::styled(
+            meter[..bars].iter().collect::<String>(),
+            Style::default().fg(GREEN),
+        ),
+        Span::styled(
+            meter[bars..].iter().collect::<String>(),
+            Style::default().fg(LINE),
+        ),
+    ]
+}
+
+/// Where a network is drawn on the dial, clockwise from the top. It stays
+/// the same from one redraw to the next and says nothing about where the
+/// network is: the adapter cannot tell.
+fn bearing(bssid: &str) -> f64 {
+    let mut hash = bssid.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    // One access point often has several addresses that differ only in the
+    // last digit: mix every bit into the top ones, which set the bearing.
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
+    (hash >> 11) as f64 / (1_u64 << 53) as f64 * TAU
+}
+
+/// One readout line: a label in a column of its own, then the value.
+fn readout_row(label: &'static str, value: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!("{label:<10}"),
+        Style::default().fg(MUTED),
+    )];
+    spans.extend(value);
+    Line::from(spans)
+}
+
+fn plain(text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(TEXT))
 }
 
 /// The number in "… · 2 client(s) seen · …", the capture's progress note.
@@ -1119,13 +1070,9 @@ fn render_capture_scope(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let bssid = engagement.and_then(|item| item.target_bssid.as_deref());
     let signal = bssid
         .and_then(|bssid| app.access_points.iter().find(|ap| ap.bssid == bssid))
-        .map(|ap| ap.power);
+        .and_then(|ap| measured(ap.power));
     let beam = sweep_angle(app);
-
-    // The stronger the signal, the nearer the target is drawn to the centre.
-    let range = signal.map_or(0.6, |power| {
-        ((-f64::from(power) - 25.0) / 70.0).clamp(0.24, 0.86)
-    });
+    let range = signal_range(signal);
     let mut blips = Vec::new();
     // Where a client is drawn says nothing about where it is.
     for index in 0..clients.min(8) {
@@ -1163,13 +1110,7 @@ fn render_capture_scope(frame: &mut Frame<'_>, area: Rect, app: &App) {
             steady: false,
         }
     });
-    let muted = Style::default().fg(MUTED);
-    let row = |label: &'static str, value: Vec<Span<'static>>| {
-        let mut spans = vec![Span::styled(format!("{label:<10}"), muted)];
-        spans.extend(value);
-        Line::from(spans)
-    };
-    let plain = |text: String| Span::styled(text, Style::default().fg(TEXT));
+    let row = readout_row;
     let mut readout = vec![
         row(
             "TARGET",
@@ -1192,28 +1133,15 @@ fn render_capture_scope(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ),
     ];
     if let Some(power) = signal {
-        let bars = ((f64::from(power) + 95.0) / 12.0).round().clamp(1.0, 5.0) as usize;
-        let meter: Vec<char> = "▂▃▅▆▇".chars().collect();
-        readout.push(row(
-            "SIGNAL",
-            vec![
-                Span::styled(
-                    meter[..bars].iter().collect::<String>(),
-                    Style::default().fg(GREEN),
-                ),
-                Span::styled(
-                    meter[bars..].iter().collect::<String>(),
-                    Style::default().fg(LINE),
-                ),
-                plain(format!("  {power} dBm")),
-            ],
-        ));
+        let mut value = signal_meter(power);
+        value.push(plain(format!("  {power} dBm")));
+        readout.push(row("SIGNAL", value));
     }
     readout.push(row(
         "CONTACTS",
         vec![
             Span::styled("◆ ", Style::default().fg(if locked { GREEN } else { RED })),
-            plain("access point   ".to_owned()),
+            plain("access point   "),
             Span::styled("• ", Style::default().fg(AMBER)),
             plain(format!("{clients} client(s)")),
         ],
@@ -1235,7 +1163,7 @@ fn render_capture_scope(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     "listening",
                     Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
                 ),
-                plain(" · handshake not seen yet".to_owned()),
+                plain(" · handshake not seen yet"),
             ]
         },
     ));
@@ -1253,14 +1181,130 @@ fn render_capture_scope(frame: &mut Frame<'_>, area: Rect, app: &App) {
             app.capture_duration
         ))],
     ));
-    readout.push(row(
+    readout.push(sweep_row(beam));
+    render_scope(frame, area, beam, &blips, readout);
+}
+
+fn sweep_row(beam: f64) -> Line<'static> {
+    readout_row(
         "SWEEP",
         vec![
             plain(format!("{:03.0}°", beam.to_degrees().floor())),
-            Span::styled("  passive monitor", muted),
+            Span::styled("  passive monitor", Style::default().fg(MUTED)),
         ],
-    ));
+    )
+}
 
+/// The discovery screen: the same radar, with each network seen so far as a
+/// contact, and the readouts beside it.
+fn render_scan_scope(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let networks = app.task_networks();
+    let beam = sweep_angle(app);
+    // The strongest are drawn last, on top of any they overlap.
+    let blips: Vec<Blip> = networks
+        .iter()
+        .rev()
+        .map(|network| Blip {
+            angle: bearing(&network.bssid),
+            range: signal_range(measured(network.power)),
+            symbol: "◆",
+            label: "",
+            faint: Color::Rgb(96, 22, 34),
+            bright: RED,
+            steady: false,
+        })
+        .collect();
+
+    let row = readout_row;
+    let adapter = match app.monitor_interface() {
+        Some(interface) => format!("{interface} · monitor mode"),
+        None => format!(
+            "{} · switching to monitor mode",
+            app.engagement
+                .as_ref()
+                .and_then(|engagement| engagement.interface.as_deref())
+                .unwrap_or("—")
+        ),
+    };
+    let mut readout = vec![
+        row(
+            "ADAPTER",
+            vec![Span::styled(
+                adapter,
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            )],
+        ),
+        row(
+            "BANDS",
+            vec![plain("2.4 and 5 GHz · hopping across channels")],
+        ),
+        row(
+            "CONTACTS",
+            if networks.is_empty() {
+                vec![
+                    Span::styled(
+                        format!("{} ", spinner(tick(app))),
+                        Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "listening",
+                        Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
+                    ),
+                    plain(" · no network seen yet"),
+                ]
+            } else {
+                vec![
+                    Span::styled("◆ ", Style::default().fg(RED)),
+                    plain(format!("{} network(s) seen so far", networks.len())),
+                ]
+            },
+        ),
+    ];
+    // As many of the strongest as there is room for, up to three.
+    let room = usize::from(area.height).saturating_sub(6).clamp(1, 3);
+    let strongest = networks
+        .iter()
+        .filter_map(|network| measured(network.power).map(|power| (power, network)));
+    for (index, (power, network)) in strongest.take(room).enumerate() {
+        let mut value = signal_meter(power);
+        value.push(plain(format!("  {power:>4} dBm  ")));
+        value.push(Span::styled(
+            network.essid.clone(),
+            Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
+        ));
+        value.push(Span::styled(
+            format!(" · ch {}", network.channel),
+            Style::default().fg(MUTED),
+        ));
+        readout.push(row(if index == 0 { "STRONGEST" } else { "" }, value));
+    }
+    readout.push(row(
+        "MODE",
+        vec![Span::styled(
+            "Receiver-only · no deauthentication, no injection",
+            Style::default().fg(AMBER),
+        )],
+    ));
+    readout.push(row(
+        "WINDOW",
+        vec![plain(format!(
+            "up to {} s · Esc twice stops and keeps the results",
+            app.task_total_secs.unwrap_or(app.scan_duration)
+        ))],
+    ));
+    readout.push(sweep_row(beam));
+    render_scope(frame, area, beam, &blips, readout);
+}
+
+/// Draws the radar screen and, when there is room, its readouts beside it,
+/// the two centred together in `area`.
+fn render_scope(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    beam: f64,
+    blips: &[Blip],
+    readout: Vec<Line<'static>>,
+) {
     const GAP: u16 = 4;
     const READOUT: u16 = 62;
     let with_readout = area.width >= 60;
@@ -1280,7 +1324,7 @@ fn render_capture_scope(frame: &mut Frame<'_>, area: Rect, app: &App) {
         frame.buffer_mut(),
         Rect::new(left, area.y, dial, area.height),
         beam,
-        &blips,
+        blips,
     );
     if with_readout {
         let lines = (readout.len() as u16).min(area.height);
@@ -1333,14 +1377,6 @@ fn generic_art(tick: usize) -> Vec<Line<'static>> {
     ]
 }
 
-fn task_art(app: &App) -> Vec<Line<'static>> {
-    let t = tick(app);
-    match app.task_kind {
-        Some(TaskKind::Scan) => scan_art(t),
-        _ => generic_art(t),
-    }
-}
-
 fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let title = app
         .task_kind
@@ -1387,13 +1423,13 @@ fn render_task_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ])
         .split(inner);
 
-    if app.task_kind == Some(TaskKind::Capture) {
-        render_capture_scope(frame, chunks[0], app);
-    } else {
-        frame.render_widget(
-            Paragraph::new(task_art(app)).alignment(Alignment::Center),
+    match app.task_kind {
+        Some(TaskKind::Capture) => render_capture_scope(frame, chunks[0], app),
+        Some(TaskKind::Scan) => render_scan_scope(frame, chunks[0], app),
+        _ => frame.render_widget(
+            Paragraph::new(generic_art(tick(app))).alignment(Alignment::Center),
             chunks[0],
-        );
+        ),
     }
 
     let elapsed = app.task_elapsed_secs();
@@ -1702,26 +1738,14 @@ mod tests {
         assert!(screen.contains("Audit       Audit stopped by the operator after 12 candidates."));
     }
 
-    /// The art is centred line by line, so its lines stay aligned only when
-    /// they are equally wide, or, for the radar, centred on the same column.
+    /// The box is centred line by line, so its lines stay aligned only when
+    /// they are equally wide.
     #[test]
-    fn the_live_art_stays_aligned_in_every_frame() {
-        fn text(line: &Line<'_>) -> Vec<char> {
-            line.spans
-                .iter()
-                .flat_map(|span| span.content.chars())
-                .collect()
-        }
+    fn the_progress_box_stays_aligned_in_every_frame() {
         for tick in 0..8 {
             for line in generic_art(tick) {
                 assert_eq!(line.width(), 64, "progress box, tick {tick}: {line}");
             }
-            let scan = scan_art(tick);
-            for line in &scan {
-                assert_eq!(line.width() % 2, 1, "radar, tick {tick}: {line}");
-            }
-            let core = text(&scan[3]);
-            assert_eq!(core[core.len() / 2], '◉', "tick {tick}");
         }
     }
 
@@ -1768,6 +1792,68 @@ mod tests {
             rendered(&app, width, height);
         }
         assert_eq!(clients_seen("no count here"), 0);
+    }
+
+    #[test]
+    fn a_running_scan_shows_the_radar_with_each_network_seen() {
+        let temporary = tempfile::tempdir().unwrap();
+        let system = crate::workflow::stubs::install(temporary.path());
+        std::fs::write(temporary.path().join("state/wait"), "").unwrap();
+        let mut app = App::with_system(Some(temporary.path().join("data")), system).unwrap();
+        let mut engagement = app.store.create("Operator", "SOW-42").unwrap();
+        engagement.interface = Some("wlan-test".to_owned());
+        app.engagement = Some(engagement);
+        app.tab = Tab::Discover;
+        app.handle_key(key(KeyCode::Char('s')));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while app.task_networks().is_empty() {
+            app.poll_tasks();
+            assert!(Instant::now() < deadline, "the scan saw nothing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let screen = rendered(&app, 120, 40);
+        assert!(
+            screen
+                .chars()
+                .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+        );
+        assert!(screen.contains("ADAPTER   wlan-test · monitor mode"));
+        assert!(screen.contains("◆ 1 network(s) seen so far"));
+        assert!(screen.contains("STRONGEST ▂▃▅▆▇   -42 dBm  test · ch 6"));
+        assert!(screen.contains("Receiver-only · no deauthentication, no injection"));
+        assert!(screen.contains("up to 60 s · Esc twice stops and keeps the results"));
+        // One contact on the dial, besides the one in the readout.
+        assert_eq!(screen.matches('◆').count(), 2);
+        // The radar has the panel to itself.
+        assert!(!screen.contains("S starts a passive"));
+
+        // No size makes the radar draw outside its panel.
+        for (width, height) in [(80, 24), (60, 20), (40, 12), (20, 8), (200, 70)] {
+            rendered(&app, width, height);
+        }
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        while app.task_running {
+            app.poll_tasks();
+            assert!(Instant::now() < deadline, "the scan did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(rendered(&app, 120, 40).contains("S starts a passive"));
+        assert!(app.shutdown(|_| {}).is_empty());
+    }
+
+    #[test]
+    fn a_network_keeps_its_place_and_nears_the_centre_as_it_strengthens() {
+        assert_eq!(bearing("02:1A:7D:4C:9E:11"), bearing("02:1A:7D:4C:9E:11"));
+        // Neighbouring addresses of one access point are drawn apart.
+        let apart = (bearing("02:1A:7D:4C:9E:11") - bearing("02:1A:7D:4C:9E:12")).abs();
+        assert!(apart > 0.5 && apart < TAU - 0.5, "{apart}");
+        assert!((0.0..TAU).contains(&bearing("02:1A:7D:4C:9E:11")));
+        assert!(signal_range(measured(-40)) < signal_range(measured(-70)));
+        // No reading is not a strong signal.
+        assert_eq!(measured(-1), None);
+        assert_eq!(signal_range(measured(-1)), 0.6);
     }
 
     #[test]

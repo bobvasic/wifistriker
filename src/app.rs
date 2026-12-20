@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::any::Any;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1608,6 +1609,13 @@ impl App {
         } else {
             self.task_detail.clone()
         }
+    }
+
+    /// The networks the running discovery has seen so far.
+    pub fn task_networks(&self) -> Arc<Vec<AccessPoint>> {
+        self.task_progress()
+            .map(|progress| progress.networks)
+            .unwrap_or_default()
     }
 
     fn clear_task(&mut self) {

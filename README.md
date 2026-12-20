@@ -37,7 +37,7 @@ router exploitation.
   <img src="assets/wifistriker-tui.gif" alt="Animated walkthrough of the WiFiStriker terminal interface: authorization, adapter selection, passive discovery, target selection, handshake capture, offline audit and the assessment report" width="100%">
 </p>
 <p align="center">
-  <sub>The six-step workflow at 120 × 47, opening on the capture radar. Every frame is drawn by the application's own interface code, with demonstration data.</sub>
+  <sub>The six-step workflow at 120 × 47, opening on the discovery radar. Every frame is drawn by the application's own interface code, with demonstration data.</sub>
 </p>
 
 ## Install with one command

@@ -25,14 +25,15 @@ CHROME = os.environ.get("CHROME", "google-chrome")
 BOX = set("─│╭╮╰╯├┤┬┴┼═║╔╗╚╝")
 BLOCKS = "▁▂▃▄▅▆▇█"
 
-# The loop: (screen, milliseconds shown). It opens on one turn of the radar.
+# The loop: (screen, milliseconds shown). It opens on one turn of the
+# discovery radar and follows the workflow to the capture radar and on.
 SEQUENCE = (
-    [(f"capture-f{i:02}", 100) for i in range(48)]
+    [(f"sweep-f{i:02}", 100) for i in range(48)]
+    + [("discover", 2400), ("capture-ready", 1600)]
+    + [(f"capture-f{i:02}", 100) for i in range(48)]
     + [("audit", 1500), ("audit-all", 2800), ("audit-running", 2600)]
     + [("report-secret", 3200), ("report", 2400)]
     + [("authorize", 2400), ("adapter", 2200)]
-    + [(f"sweep-f{i:02}", 180) for i in range(16)]
-    + [("discover", 2800), ("capture-ready", 2000)]
 )
 STILL = "capture-f20"
 
@@ -162,12 +163,13 @@ def main(args):
     directory, out = args[0], args[1]
     frames = [Image.open(render(directory, name)).convert("RGB") for name, _ in SEQUENCE]
     # One palette for every frame, taken from the long-held ones and a few of
-    # the animation, so that colours do not shift from frame to frame.
+    # the animation, so that colours do not shift from frame to frame. The
+    # octree keeps the large flat panel colours, which MAXCOVERAGE dropped.
     keys = [f for f, (n, d) in zip(frames, SEQUENCE) if d > 500 or n.endswith(("0", "8"))]
     sheet = Image.new("RGB", (keys[0].width, keys[0].height * len(keys)))
     for i, k in enumerate(keys):
         sheet.paste(k, (0, i * k.height))
-    pal = sheet.quantize(colors=255, method=Image.Quantize.MAXCOVERAGE, dither=Image.Dither.NONE)
+    pal = sheet.quantize(colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
     q = [f.quantize(palette=pal, dither=Image.Dither.NONE) for f in frames]
     q[0].save(out, save_all=True, append_images=q[1:], duration=[d for _, d in SEQUENCE],
               loop=0, optimize=False, disposal=1)

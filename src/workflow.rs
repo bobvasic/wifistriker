@@ -73,6 +73,8 @@ pub struct ProgressState {
     pub note: String,
     /// The completed share of the work, when the task itself knows it.
     pub ratio: Option<f64>,
+    /// The networks a running discovery has seen so far, for its radar.
+    pub networks: Arc<Vec<AccessPoint>>,
     stage: Option<Stage>,
 }
 
@@ -96,18 +98,21 @@ impl Progress {
     /// part's `share` of the whole.
     pub fn set_stage(&self, label: impl Into<String>, start: f64, share: f64) {
         *lock(&self.0) = ProgressState {
-            note: String::new(),
-            ratio: None,
             stage: Some(Stage {
                 label: label.into(),
                 start,
                 share,
             }),
+            ..ProgressState::default()
         };
     }
 
     pub fn set_ratio(&self, ratio: Option<f64>) {
         lock(&self.0).ratio = ratio.map(|value| value.clamp(0.0, 1.0));
+    }
+
+    pub fn set_networks(&self, networks: Vec<AccessPoint>) {
+        lock(&self.0).networks = Arc::new(networks);
     }
 
     pub fn snapshot(&self) -> ProgressState {
@@ -471,11 +476,13 @@ pub fn passive_scan(
             if let Some(csv) = &live.csv
                 && let Ok(data) = fs::read(csv)
             {
+                let networks = parse_airodump_csv(&data);
                 progress.set(format!(
                     "{} network(s) seen so far · scan data {}",
-                    parse_airodump_csv(&data).len(),
+                    networks.len(),
                     format_bytes(data.len() as u64)
                 ));
+                progress.set_networks(networks);
             }
             false
         },

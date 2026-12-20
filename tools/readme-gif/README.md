@@ -21,10 +21,11 @@ The WebP is a still of the capture radar.
 - **Data:** keep it fictional: lab network names, locally administered `02:`
   MAC addresses, a made-up passphrase.
 - **Order and timing:** `SEQUENCE` in `render.py`. The loop opens on one turn
-  of the capture radar, and a new feature belongs in it, shown in use.
+  of the discovery radar, which leads to the capture radar, and a new feature
+  belongs in it, shown in use.
 - **Checking wording:** `python3 tools/readme-gif/render.py --text
   target/readme-gif/audit.json` prints a screen as text.
-- **Runs differ only at the radar:** its beam follows real elapsed time, so a
+- **Runs differ only at the radars:** the beam follows real elapsed time, so a
   few milliseconds of drawing time turn it by under a degree from one run to
   the next. Every other screen comes out identical.
 - **Website:** wifistriker.com shows a copy of the GIF, with the WebP as the

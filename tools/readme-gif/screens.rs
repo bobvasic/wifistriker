@@ -165,10 +165,16 @@ fn running(
     app.log(detail);
 }
 
+/// A scan reads what it has seen every two seconds, strongest first: the
+/// count it has reached `elapsed_ms` into the scan.
+fn seen_after(elapsed_ms: u64) -> usize {
+    (5 + elapsed_ms.saturating_sub(14_000) / 2000).min(7) as usize
+}
+
 fn scanning(root: &Path, elapsed_ms: u64) -> App {
     let mut app = adapter_selected(root);
     app.monitor.set(Some(IFACE.to_owned()));
-    let seen = 3 + (elapsed_ms / 4200).min(4);
+    let seen = seen_after(elapsed_ms);
     running(
         &mut app,
         TaskKind::Scan,
@@ -180,6 +186,9 @@ fn scanning(root: &Path, elapsed_ms: u64) -> App {
         &format!("{seen} network(s) seen so far · scan data 1.{} KiB", 2 + seen),
         None,
     );
+    let mut networks = lab_networks();
+    networks.truncate(seen);
+    app.task.as_ref().unwrap().progress.set_networks(networks);
     app
 }
 
@@ -214,8 +223,16 @@ fn discovered(root: &Path) -> App {
         "$ # privileged helper: scan {IFACE} 60 {WORKSPACE}/scan-20261218T094805Z"
     ));
     app.log("Passive discovery found 7 AP(s).");
+    app.access_points = lab_networks();
+    app.access_point_index = 1;
+    app.status = "Passive discovery found 7 AP(s).".to_owned();
+    app
+}
+
+/// The networks of the demonstration, strongest first.
+fn lab_networks() -> Vec<AccessPoint> {
     let wpa2 = ["WPA2", "CCMP", "PSK"];
-    app.access_points = vec![
+    vec![
         access_point(-38, 36, "LAB-CORP-5G", "02:1A:7D:4C:9E:10", wpa2, 412),
         access_point(-44, CHANNEL, ESSID, BSSID, wpa2, 388),
         access_point(-57, 1, "LAB-IOT", "02:1A:7D:4C:9E:12", wpa2, 301),
@@ -244,10 +261,7 @@ fn discovered(root: &Path) -> App {
             ["WPA2", "CCMP", "MGT"],
             64,
         ),
-    ];
-    app.access_point_index = 1;
-    app.status = "Passive discovery found 7 AP(s).".to_owned();
-    app
+    ]
 }
 
 fn targeted(root: &Path) -> App {
@@ -403,9 +417,10 @@ fn dump_screens() {
             &format!("capture-f{frame:02}"),
         );
     }
-    // One cycle of the discovery sweep, a frame per 180 ms animation tick.
-    for frame in 0..16 {
-        let elapsed = 120 * 180 + frame * 180 + 60;
+    // One turn of the discovery radar, 14 s into a 60 s scan, as above.
+    // Two networks come into view during it.
+    for frame in 0..48 {
+        let elapsed = 3 * 4800 + frame * 100 + 50;
         dump(
             &out,
             &scanning(root, elapsed),
