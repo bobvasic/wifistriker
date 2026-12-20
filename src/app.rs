@@ -2511,3 +2511,9 @@ mod tests {
         assert_eq!(format_duration(3725), "1h 02m");
     }
 }
+
+/// The screens of the README recording, staged with demonstration data; see
+/// `tools/readme-gif/README.md`.
+#[cfg(test)]
+#[path = "../tools/readme-gif/screens.rs"]
+mod readme_screens;

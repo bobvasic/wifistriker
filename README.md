@@ -280,6 +280,7 @@ The main modules:
 - `store.rs` / `report.rs` / `pdf.rs` — private state and assessment evidence
 - `wordlists.rs` — the managed dictionary catalog and its downloads
 - `packaging/wifistriker-privileged` — the root helper, a POSIX shell script
+- `tools/readme-gif/` — draws the interface recording at the top of this README
 
 ## Limitations
 
