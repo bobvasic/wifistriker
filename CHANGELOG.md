@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.1 — 2026-12-21
 
 - Fixed the activity panel, which could hide its newest entries below its bottom edge when an earlier entry, such as an Aircrack-ng command line, was long enough to wrap. Stopping an **All five in turn** audit was one case: its summary of the whole run was not shown.
 
