@@ -1517,18 +1517,28 @@ fn status_line(app: &App) -> Paragraph<'_> {
 }
 
 fn render_log(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let start = app.logs.len().saturating_sub(inner_height);
-    let lines = app.logs[start..]
-        .iter()
-        .map(|line| Line::from(Span::styled(line.as_str(), Style::default().fg(MUTED))))
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: true })
-            .block(bordered("LIVE ACTIVITY · handle output as sensitive")),
-        area,
-    );
+    let block = bordered("LIVE ACTIVITY · handle output as sensitive");
+    let inner = block.inner(area);
+    let height = usize::from(inner.height);
+    let width = usize::from(inner.width).max(1);
+    // The entries are wrapped here, newest first, so that the rows kept are
+    // the newest ones. Left to the paragraph, a long entry such as an
+    // aircrack-ng call pushed the latest entries below the panel.
+    let mut rows = Vec::new();
+    for entry in app.logs.iter().rev() {
+        if rows.len() >= height {
+            break;
+        }
+        for row in textwrap::wrap(entry, width).into_iter().rev() {
+            rows.push(Line::from(Span::styled(
+                row.into_owned(),
+                Style::default().fg(MUTED),
+            )));
+        }
+    }
+    rows.truncate(height);
+    rows.reverse();
+    frame.render_widget(Paragraph::new(rows).block(block), area);
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -1715,6 +1725,32 @@ mod tests {
                 "{tab:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_activity_panel_keeps_the_newest_entry_in_view() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new(Some(temporary.path().to_owned())).unwrap();
+        for number in 0..12 {
+            app.logs.push(format!("older entry {number}"));
+        }
+        // A command line long enough to wrap onto several rows of the panel,
+        // as an aircrack-ng call with its paths does.
+        app.logs.push(format!(
+            "$ /usr/bin/aircrack-ng -w {}/wordlist.txt -b 02:00:00:00:00:01 capture.cap",
+            "/home/operator/.local/share/wifistriker".repeat(6)
+        ));
+        app.logs.push("newest entry".to_owned());
+
+        // Seven rows: the newest entry, below the end of the wrapped one.
+        let screen = rendered(&app, 120, 40);
+        assert!(screen.contains("newest entry"), "{screen}");
+        assert!(screen.contains("02:00:00:00:00:01 capture.cap"), "{screen}");
+        assert!(!screen.contains("older entry 0"), "{screen}");
+
+        // One row: the newest entry still.
+        let screen = rendered(&app, 100, 30);
+        assert!(screen.contains("newest entry"), "{screen}");
     }
 
     #[test]

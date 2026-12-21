@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed the activity panel, which could hide its newest entries below its bottom edge when an earlier entry, such as an Aircrack-ng command line, was long enough to wrap. Stopping an **All five in turn** audit was one case: its summary of the whole run was not shown.
+
 ## 1.3.0 — 2026-12-21
 
 - The capture step now shows a radar screen while it waits for a handshake: a rotating beam with an afterglow, the target placed by its signal strength, one contact per client seen, and the target, signal, capture window and receiver-only mode beside it. While a capture runs, the radar takes the place of the text panel above it.
